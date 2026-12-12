@@ -5,9 +5,7 @@ module series
 
 import math
 import time
-import base.clock
 import base.errors
-import kernels
 import kernels.stats
 import kernels.units
 import observations
@@ -60,13 +58,15 @@ pub:
 
 // validate verifies WindowConfig invariants without mutating state.
 pub fn (c WindowConfig) validate() ! {
-	_ = c
-	_ = math.is_finite(0.0)
-	_ = clock.TimeSource.unset
-	_ = kernels.NanPolicy.reject
-	_ = stats.new_moments
-	_ = uncertainty.UncertaintyKind.unset
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if c.capacity < 1 || c.capacity > max_window_capacity {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'window capacity out of bounds')
+	}
+	if c.overflow == .unset || c.order == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset window overflow or order policy')
+	}
+	if !c.expected_unit.is_valid() {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'expected_unit must be valid')
+	}
 }
 
 // Window[T] is a fixed-capacity bounded FIFO ring of owned Observation[T] values
@@ -88,8 +88,13 @@ mut:
 
 // new_window allocates a bounded Window[T] after validating cfg.
 pub fn new_window[T](cfg WindowConfig) !Window[T] {
-	_ = cfg
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	cfg.validate()!
+	buf := []observations.Observation[T]{len: cfg.capacity, cap: cfg.capacity}
+	return Window[T]{
+		cfg:   cfg
+		valid: true
+		buf:   buf
+	}
 }
 
 // is_valid reports whether w was validly constructed and not destroyed.
@@ -133,24 +138,77 @@ pub fn (w Window[T]) expected_unit() units.Unit {
 // push validates and appends a cloned Observation[T] into w (caller retains ownership of obs).
 // Error-atomic: any rejection leaves len, head, evicted, and stored observations unchanged.
 pub fn (mut w Window[T]) push(obs observations.Observation[T]) ! {
-	_ = w
-	_ = obs
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if !w.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'window is uninitialized')
+	}
+	if !obs.is_valid() {
+		return errors.new_literal(err_invalid_observation, .invalid_input, 'observation must be valid')
+	}
+	ou := obs.unit()
+	eu := w.cfg.expected_unit
+	if !ou.dimension().equals(eu.dimension()) || ou.scale() != eu.scale()
+		|| ou.offset() != eu.offset() {
+		return errors.new_literal(err_unit_mismatch, .invalid_input, 'observation unit does not match window expected_unit')
+	}
+	st := obs.sample_time()
+	if w.has_domain && (st.domain() != w.dom || st.domain_id() != w.dom_id) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observation clock domain mismatch')
+	}
+	if w.count > 0 && w.cfg.order != .unordered {
+		last_idx := (w.head + w.count - 1) % w.cfg.capacity
+		cmp := st.compare_in_domain(w.buf[last_idx].sample_time()) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_clock_domain_mismatch, .conflict, 'observation clock domain comparison failed')
+		}
+		if w.cfg.order == .non_decreasing && cmp < 0 {
+			return errors.new_literal(err_non_monotonic_time, .invalid_input, 'observation timestamp violates non_decreasing order')
+		}
+		if w.cfg.order == .strictly_increasing && cmp <= 0 {
+			return errors.new_literal(err_non_monotonic_time, .invalid_input, 'observation timestamp violates strictly_increasing order')
+		}
+	}
+	if w.count == w.cfg.capacity && w.cfg.overflow == .reject {
+		return errors.new_literal(err_window_full, .limit_exceeded, 'window is full under reject overflow policy')
+	}
+	cloned := obs.clone()
+	if !w.has_domain {
+		w.has_domain = true
+		w.dom = st.domain()
+		w.dom_id = st.domain_id()
+	}
+	if w.count == w.cfg.capacity {
+		w.buf[w.head].destroy()
+		w.buf[w.head] = cloned
+		w.head = (w.head + 1) % w.cfg.capacity
+		w.evicted++
+	} else {
+		tail := (w.head + w.count) % w.cfg.capacity
+		w.buf[tail] = cloned
+		w.count++
+	}
 }
 
 // pop removes the oldest observation and transfers ownership to the caller (or none if empty).
 // Caller must call destroy() on the returned Observation[T] under -gc none.
 pub fn (mut w Window[T]) pop() ?observations.Observation[T] {
-	_ = w
-	return none
+	if !w.is_valid() || w.count == 0 {
+		return none
+	}
+	out := w.buf[w.head]
+	w.buf[w.head] = observations.Observation[T]{}
+	w.head = (w.head + 1) % w.cfg.capacity
+	w.count--
+	return out
 }
 
 // at_clone returns an independent owned clone of the observation at 0 <= index < len (0 = oldest),
 // or none when out of bounds or uninitialized. Caller must call destroy() under -gc none.
 pub fn (w Window[T]) at_clone(index int) ?observations.Observation[T] {
-	_ = w
-	_ = index
-	return none
+	if !w.is_valid() || index < 0 || index >= w.count {
+		return none
+	}
+	idx := (w.head + index) % w.cfg.capacity
+	return w.buf[idx].clone()
 }
 
 // latest_clone returns an independent owned clone of the newest observation, or none if empty.
@@ -199,15 +257,65 @@ pub fn (w Window[T]) source_view_at(index int) ?provenance.SourceView {
 	return w.buf[idx].source_view()
 }
 
+fn map_age_err(err IError) IError {
+	c := errors.code_of(err)
+	errors.destroy_error(err)
+	return match c {
+		observations.err_clock_domain_mismatch {
+			errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain mismatch')
+		}
+		observations.err_future_observation {
+			errors.new_literal(err_future_observation, .invalid_input, 'observation timestamp is in the future')
+		}
+		observations.err_overflow {
+			errors.new_literal(err_overflow, .invalid_input, 'observation age overflow')
+		}
+		else {
+			errors.new_literal(err_invalid_policy, .invalid_input, 'invalid observation timestamp or policy')
+		}
+	}
+}
+
 // prune_older_than destroys and removes every observation older than max_age at now.
 // Error-atomic: validates now, max_age, clock domain, and non-future/representable timestamps
 // across all entries first (failing closed on future samples with err_future_observation).
 // Emptying via prune_older_than preserves the clock-domain lock (call clear() to reset it).
 pub fn (mut w Window[T]) prune_older_than(now provenance.SampleTime, max_age time.Duration) !int {
-	_ = w
-	_ = now
-	_ = max_age
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if !w.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'window is uninitialized')
+	}
+	if !now.is_valid() || i64(max_age) < 0 {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid now timestamp or negative max_age')
+	}
+	if w.has_domain && (now.domain() != w.dom || now.domain_id() != w.dom_id) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'now clock domain mismatch')
+	}
+	for i := 0; i < w.count; i++ {
+		idx := (w.head + i) % w.cfg.capacity
+		_ = w.buf[idx].age_at(now) or { return map_age_err(err) }
+	}
+	mut kept := 0
+	mut removed := 0
+	for i := 0; i < w.count; i++ {
+		src_idx := (w.head + i) % w.cfg.capacity
+		age := w.buf[src_idx].age_at(now) or { return map_age_err(err) }
+		if age > max_age {
+			w.buf[src_idx].destroy()
+			removed++
+		} else {
+			dst_idx := (w.head + kept) % w.cfg.capacity
+			if dst_idx != src_idx {
+				w.buf[dst_idx] = w.buf[src_idx]
+				w.buf[src_idx] = observations.Observation[T]{}
+			}
+			kept++
+		}
+	}
+	w.count = kept
+	if kept == 0 {
+		w.head = 0
+	}
+	return removed
 }
 
 // clear destroys all stored observations and resets the clock-domain lock while retaining
@@ -260,8 +368,22 @@ pub:
 
 // validate verifies ReadPolicy, uncertainty_mode != .unset, and min_samples bounds.
 pub fn (c ReductionConfig) validate() ! {
-	_ = c
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	c.read.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid read policy in reduction config')
+	}
+	if c.uncertainty_mode == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset uncertainty_mode in reduction config')
+	}
+	if c.uncertainty_mode == .min_max_interval {
+		if c.min_samples < 1 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'min_samples must be >= 1 for min_max_interval')
+		}
+	} else {
+		if c.min_samples < 2 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'min_samples must be >= 2 for std_dev or standard_error')
+		}
+	}
 }
 
 // SeriesSummary accounts for every sample in a Window[f64] at a given instant and policy.
@@ -283,34 +405,374 @@ pub:
 	combined_quality       quality.Quality
 }
 
+fn validate_read_window[T](win &Window[T], now provenance.SampleTime, policy observations.ReadPolicy) ! {
+	if !win.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'window is uninitialized')
+	}
+	policy.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid read policy')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid now timestamp')
+	}
+	if win.has_domain && (now.domain() != win.dom || now.domain_id() != win.dom_id) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'now clock domain mismatch')
+	}
+	for i := 0; i < win.count; i++ {
+		idx := (win.head + i) % win.cfg.capacity
+		_ = win.buf[idx].age_at(now) or { return map_age_err(err) }
+	}
+}
+
 // summarize_f64 classifies every sample in win against now and policy without mutating win.
 // Fails closed on invalid win/now/policy, clock domain mismatch, future sample, or age overflow.
 pub fn summarize_f64(win &Window[f64], now provenance.SampleTime, policy observations.ReadPolicy) !SeriesSummary {
-	_ = win
-	_ = now
-	_ = policy
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	validate_read_window[f64](win, now, policy)!
+	mut usable := 0
+	mut absent := 0
+	mut stale := 0
+	mut rejected := 0
+	mut combined_qual := quality.valid()
+	for i := 0; i < win.count; i++ {
+		idx := (win.head + i) % win.cfg.capacity
+		obs := &win.buf[idx]
+		if !obs.has_value() {
+			absent++
+			continue
+		}
+		age := obs.age_at(now) or { return map_age_err(err) }
+		if age > policy.max_age {
+			stale++
+			continue
+		}
+		q := obs.quality()
+		is_use := q.is_usable(policy.usability) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid usability policy')
+		}
+		if !is_use {
+			rejected++
+			continue
+		}
+		usable++
+		combined_qual = quality.combine(combined_qual, q) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_observation, .invalid_input, 'failed to combine sample quality')
+		}
+	}
+	if usable == 0 {
+		combined_qual = quality.unknown(.insufficient_samples) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'failed to construct unknown quality')
+		}
+	}
+	return SeriesSummary{
+		total_count:            win.count
+		usable_count:           usable
+		absent_count:           absent
+		stale_count:            stale
+		rejected_quality_count: rejected
+		combined_quality:       combined_qual
+	}
+}
+
+struct UsableSample {
+	ok   bool
+	val  f64
+	qual quality.Quality
+	ts   provenance.SampleTime
+}
+
+fn usable_f64_at(win &Window[f64], index int, now provenance.SampleTime, policy observations.ReadPolicy) !UsableSample {
+	idx := (win.head + index) % win.cfg.capacity
+	obs := &win.buf[idx]
+	if !obs.has_value() {
+		return UsableSample{}
+	}
+	age := obs.age_at(now) or { return map_age_err(err) }
+	if age > policy.max_age {
+		return UsableSample{}
+	}
+	q := obs.quality()
+	is_use := q.is_usable(policy.usability) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid usability policy')
+	}
+	if !is_use {
+		return UsableSample{}
+	}
+	val := obs.value() or {
+		return errors.new_literal(err_invalid_observation, .invalid_input, 'missing usable observation value')
+	}
+	return UsableSample{
+		ok:   true
+		val:  val
+		qual: q
+		ts:   obs.sample_time()
+	}
+}
+
+fn map_new_estimate_err(err IError) IError {
+	c := errors.code_of(err)
+	errors.destroy_error(err)
+	if c == observations.err_nan_or_inf || c == observations.err_overflow {
+		return errors.new_literal(err_overflow, .invalid_input, 'estimate value or uncertainty overflow')
+	}
+	return errors.new_literal(err_invalid_config, .invalid_input, 'failed to construct estimate')
 }
 
 // estimate_mean_f64 reduces fresh usable samples in win into an Estimate[f64] using
-// kernels.stats.Moments (Welford online mean/variance) and semilattice quality join.
+// centered/scaled kernels.stats.Moments (Welford online mean/variance) and semilattice quality join.
 // Freshness monotonicity: the returned Estimate's SampleTime is the oldest contributing
 // usable sample's SampleTime, never rejuvenating near-expired data.
 pub fn estimate_mean_f64(win &Window[f64], source provenance.Source, model provenance.ModelRef, now provenance.SampleTime, cfg ReductionConfig) !observations.Estimate[f64] {
-	_ = win
-	_ = source
-	_ = model
-	_ = now
-	_ = cfg
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if !win.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'window is uninitialized')
+	}
+	if !source.is_valid() {
+		return errors.new_literal(err_invalid_source, .invalid_input, 'source must be valid')
+	}
+	if !model.is_valid() {
+		return errors.new_literal(err_invalid_model, .invalid_input, 'model must be valid')
+	}
+	if !now.is_valid() {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid now timestamp')
+	}
+	cfg.validate()!
+	if win.has_domain && (now.domain() != win.dom || now.domain_id() != win.dom_id) {
+		return errors.new_literal(err_clock_domain_mismatch, .conflict, 'now clock domain mismatch')
+	}
+	for i := 0; i < win.count; i++ {
+		idx := (win.head + i) % win.cfg.capacity
+		_ = win.buf[idx].age_at(now) or { return map_age_err(err) }
+	}
+
+	mut usable_count := 0
+	mut combined_qual := quality.valid()
+	mut has_oldest := false
+	mut oldest_ts := provenance.SampleTime{}
+	mut x0 := 0.0
+	mut min_val := 0.0
+	mut max_val := 0.0
+	mut shift_overflow := false
+	mut max_abs_shift := 0.0
+
+	for i := 0; i < win.count; i++ {
+		s := usable_f64_at(win, i, now, cfg.read)!
+		if !s.ok {
+			continue
+		}
+		if !math.is_finite(s.val) {
+			return errors.new_literal(err_overflow, .invalid_input, 'moments add overflow or non-finite value')
+		}
+		if usable_count == 0 {
+			x0 = s.val
+			min_val = s.val
+			max_val = s.val
+		} else {
+			if s.val < min_val {
+				min_val = s.val
+			}
+			if s.val > max_val {
+				max_val = s.val
+			}
+		}
+		diff := s.val - x0
+		if !math.is_finite(diff) {
+			shift_overflow = true
+		} else if math.abs(diff) > max_abs_shift {
+			max_abs_shift = math.abs(diff)
+		}
+		combined_qual = quality.combine(combined_qual, s.qual) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_observation, .invalid_input, 'failed to combine sample quality')
+		}
+		if !has_oldest {
+			has_oldest = true
+			oldest_ts = s.ts
+		} else {
+			cmp := s.ts.compare_in_domain(oldest_ts) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_clock_domain_mismatch, .conflict, 'clock domain comparison failed')
+			}
+			if cmp < 0 {
+				oldest_ts = s.ts
+			}
+		}
+		usable_count++
+	}
+	if usable_count < cfg.min_samples {
+		return errors.new_literal(err_insufficient_samples, .invalid_input, 'insufficient usable samples for reduction')
+	}
+
+	mut mean := 0.0
+	mut scale := 1.0
+	mut moments := stats.new_moments(.reject) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize moments')
+	}
+	if !shift_overflow {
+		if max_abs_shift > 1e100 || (max_abs_shift > 0.0 && max_abs_shift < 1e-100) {
+			scale = max_abs_shift
+		}
+		for i := 0; i < win.count; i++ {
+			s := usable_f64_at(win, i, now, cfg.read)!
+			if !s.ok {
+				continue
+			}
+			moments.add((s.val - x0) / scale) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .invalid_input, 'moments add overflow or non-finite value')
+			}
+		}
+		mean_shift := moments.mean() or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .invalid_input, 'moments mean overflow')
+		}
+		mean = x0 + mean_shift * scale
+	} else {
+		for i := 0; i < win.count; i++ {
+			s := usable_f64_at(win, i, now, cfg.read)!
+			if !s.ok {
+				continue
+			}
+			mean += s.val / f64(usable_count)
+		}
+	}
+	if !math.is_finite(mean) {
+		return errors.new_literal(err_overflow, .invalid_input, 'non-finite mean')
+	}
+
+	mut unc := uncertainty.Uncertainty{}
+	if cfg.uncertainty_mode == .min_max_interval {
+		iv := uncertainty.new_interval(min_val, max_val) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .invalid_input, 'invalid min_max_interval bounds')
+		}
+		unc = uncertainty.from_interval(iv) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .invalid_input, 'invalid interval uncertainty')
+		}
+	} else if cfg.uncertainty_mode == .sample_std_dev || cfg.uncertainty_mode == .standard_error {
+		mut sd := 0.0
+		if !shift_overflow {
+			sd_scaled := moments.std_dev(1) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .invalid_input, 'moments std_dev overflow')
+			}
+			sd = sd_scaled * scale
+		} else {
+			mut half_scale := 0.0
+			for i := 0; i < win.count; i++ {
+				s := usable_f64_at(win, i, now, cfg.read)!
+				if !s.ok {
+					continue
+				}
+				hd := math.abs(s.val / 2.0 - mean / 2.0)
+				if hd > half_scale {
+					half_scale = hd
+				}
+			}
+			mut scaled_moments := stats.new_moments(.reject) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize moments')
+			}
+			for i := 0; i < win.count; i++ {
+				s := usable_f64_at(win, i, now, cfg.read)!
+				if !s.ok {
+					continue
+				}
+				d := if half_scale > 0.0 { (s.val / 2.0 - mean / 2.0) / half_scale } else { 0.0 }
+				scaled_moments.add(d) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_overflow, .invalid_input, 'moments add overflow or non-finite value')
+				}
+			}
+			sd_scaled := scaled_moments.std_dev(1) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .invalid_input, 'moments std_dev overflow')
+			}
+			sd = sd_scaled * half_scale * 2.0
+		}
+		if !math.is_finite(sd) {
+			return errors.new_literal(err_overflow, .invalid_input, 'non-finite sample std_dev')
+		}
+		if cfg.uncertainty_mode == .standard_error {
+			se := sd / math.sqrt(f64(usable_count))
+			if !math.is_finite(se) {
+				return errors.new_literal(err_overflow, .invalid_input, 'non-finite standard error')
+			}
+			unc = uncertainty.from_std_dev(se) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .invalid_input, 'invalid standard error uncertainty')
+			}
+		} else {
+			unc = uncertainty.from_std_dev(sd) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .invalid_input, 'invalid std_dev uncertainty')
+			}
+		}
+	} else {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset uncertainty_mode')
+	}
+	defer {
+		unc.destroy()
+	}
+	return observations.new_estimate[f64](mean, source, model, oldest_ts, win.expected_unit(),
+		combined_qual, unc) or { return map_new_estimate_err(err) }
 }
 
 // collect_fresh_values_into copies fresh usable observation values from win into caller-provided dst.
 // Error-atomic: validates domain, non-future timestamps, and dst capacity before writing any element.
 pub fn collect_fresh_values_into[T](win &Window[T], now provenance.SampleTime, mut dst []T, policy observations.ReadPolicy) !int {
-	_ = win
-	_ = now
-	_ = dst
-	_ = policy
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	validate_read_window[T](win, now, policy)!
+	mut usable := 0
+	for i := 0; i < win.count; i++ {
+		idx := (win.head + i) % win.cfg.capacity
+		obs := &win.buf[idx]
+		if !obs.has_value() {
+			continue
+		}
+		age := obs.age_at(now) or { return map_age_err(err) }
+		if age > policy.max_age {
+			continue
+		}
+		is_use := obs.quality().is_usable(policy.usability) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid usability policy')
+		}
+		if !is_use {
+			continue
+		}
+		usable++
+	}
+	if usable > dst.len {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'destination slice too small for fresh values')
+	}
+	mut written := 0
+	for i := 0; i < win.count; i++ {
+		idx := (win.head + i) % win.cfg.capacity
+		obs := &win.buf[idx]
+		if !obs.has_value() {
+			continue
+		}
+		age := obs.age_at(now) or { return map_age_err(err) }
+		if age > policy.max_age {
+			continue
+		}
+		is_use := obs.quality().is_usable(policy.usability) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid usability policy')
+		}
+		if !is_use {
+			continue
+		}
+		val := obs.value() or {
+			return errors.new_literal(err_invalid_observation, .invalid_input, 'missing usable observation value')
+		}
+		dst[written] = val
+		written++
+	}
+	return written
 }

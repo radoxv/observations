@@ -79,10 +79,26 @@ pub struct Quality {
 // new_quality constructs a validated Quality, rejecting .unset status/reason,
 // inconsistent (valid vs non-ok) pairings, or unknown flag bits.
 pub fn new_quality(status Status, reason Reason, flags u32) !Quality {
-	_ = status
-	_ = reason
-	_ = flags
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if status == .unset {
+		return errors.new_literal(err_invalid_status, .invalid_input, 'quality status must not be unset')
+	}
+	if reason == .unset {
+		return errors.new_literal(err_invalid_reason, .invalid_input, 'quality reason must not be unset')
+	}
+	if status == .valid && reason != .ok {
+		return errors.new_literal(err_invalid_reason, .invalid_input, 'valid quality requires Reason.ok')
+	}
+	if status != .valid && reason == .ok {
+		return errors.new_literal(err_invalid_reason, .invalid_input, 'non-valid quality must not use Reason.ok')
+	}
+	if (flags & ~flag_all_known) != 0 {
+		return errors.new_literal(err_invalid_flags, .invalid_input, 'unknown quality flag bits')
+	}
+	return Quality{
+		st:  status
+		rsn: reason
+		flg: flags
+	}
 }
 
 // valid returns the canonical nominal Quality (Status.valid, Reason.ok, flag_none),
@@ -203,31 +219,83 @@ pub fn (q Quality) severity() int {
 // is_usable evaluates whether q is acceptable under an explicit UsabilityPolicy.
 // Fails closed on uninitialized q (err_uninitialized) or .unset policy (err_invalid_policy).
 pub fn (q Quality) is_usable(policy UsabilityPolicy) !bool {
-	_ = q
-	_ = policy
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if !q.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'quality is uninitialized or invalid')
+	}
+	if policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'usability policy must not be unset')
+	}
+	return match policy {
+		.unset { false }
+		.valid_only { q.st == .valid }
+		.allow_uncertain { q.st == .valid || q.st == .uncertain }
+		.allow_stale { q.st == .valid || q.st == .stale }
+		.allow_degraded { q.st == .valid || q.st == .uncertain || q.st == .stale }
+	}
 }
 
 // with_flags returns a copy of q with additional validated diagnostic flags ORed in.
 pub fn (q Quality) with_flags(flags u32) !Quality {
-	_ = q
-	_ = flags
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if !q.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'quality is uninitialized or invalid')
+	}
+	if (flags & ~flag_all_known) != 0 {
+		return errors.new_literal(err_invalid_flags, .invalid_input, 'unknown quality flag bits')
+	}
+	return Quality{
+		st:  q.st
+		rsn: q.rsn
+		flg: q.flg | flags
+	}
 }
 
 // mark_stale transitions .valid or .uncertain quality to .stale(reason), preserving flags.
 // Always validates receiver (err_uninitialized) and reason != .unset/.ok (err_invalid_reason) first.
 // Already-.stale, .unknown, and .bad qualities are returned unchanged (reason and flags preserved).
 pub fn (q Quality) mark_stale(reason Reason) !Quality {
-	_ = q
-	_ = reason
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if !q.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'quality is uninitialized or invalid')
+	}
+	if reason == .unset || reason == .ok {
+		return errors.new_literal(err_invalid_reason, .invalid_input, 'mark_stale requires a non-ok diagnostic reason')
+	}
+	if q.st == .valid || q.st == .uncertain {
+		return Quality{
+			st:  .stale
+			rsn: reason
+			flg: q.flg
+		}
+	}
+	return q
 }
 
 // combine joins two valid Qualities under a commutative, associative, idempotent
 // bounded join-semilattice with identity element valid().
 pub fn combine(a Quality, b Quality) !Quality {
-	_ = a
-	_ = b
-	return errors.new_literal(err_uninitialized, .internal, 'not implemented')
+	if !a.is_valid() || !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'quality is uninitialized or invalid')
+	}
+	sa := a.severity()
+	sb := b.severity()
+	flg := a.flg | b.flg
+	if sa > sb {
+		return Quality{
+			st:  a.st
+			rsn: a.rsn
+			flg: flg
+		}
+	}
+	if sb > sa {
+		return Quality{
+			st:  b.st
+			rsn: b.rsn
+			flg: flg
+		}
+	}
+	rsn := if int(a.rsn) >= int(b.rsn) { a.rsn } else { b.rsn }
+	return Quality{
+		st:  a.st
+		rsn: rsn
+		flg: flg
+	}
 }

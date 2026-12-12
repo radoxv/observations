@@ -16,7 +16,7 @@ fusion.
 
 | Constant | Code | `base.errors.Code` | Raised by |
 | --- | --- | --- | --- |
-| `err_invalid_kind` | `200301` | `invalid_input` | Invalid/unset `UncertaintyKind` |
+| `err_invalid_kind` | `200301` | `invalid_input` | Reserved (unused) |
 | `err_nan_or_inf` | `200302` | `invalid_input` | Non-finite inputs (`NaN`/`±Inf`) in `Interval`, `Covariance`, `Uncertainty`, or fusion |
 | `err_negative_uncertainty` | `200303` | `invalid_input` | Negative `half_width`, `sigma`, `variance`, or diagonal variance |
 | `err_invalid_interval` | `200304` | `invalid_input` | `new_interval` (`lo > hi`) or invalid `Interval` passed to `from_interval` |
@@ -36,9 +36,9 @@ fusion.
 An `Interval` represents an **absolute physical enclosure** of the value (not a
 relative error margin), so affine unit conversion shifts both endpoints.
 
-- Constructors: `new_interval(lo f64, hi f64) !Interval`, `from_center_half_width(center f64, half_width f64) !Interval`
-- Queries: `is_valid() bool`, `lower() f64`, `upper() f64`, `midpoint() f64` (always satisfies `iv.contains(iv.midpoint())`, including subnormal point intervals `[p, p]` and `[-max_f64, max_f64]`), `width() !f64` (rejects overflow), `half_width() !f64` (`0.5*hi - 0.5*lo`, succeeds on `[-max_f64, max_f64] -> max_f64`), `contains(x f64) bool`, `overlaps(other Interval) bool`
-- Algebra: `intersect(other Interval) ?Interval`, `hull(other Interval) !Interval`, `add(other Interval) !Interval`, `sub(other Interval) !Interval`, `scale(factor f64) !Interval` (flips bounds when `factor < 0`).
+- Constructors: `new_interval(lo f64, hi f64) !Interval`, `from_center_half_width(center f64, half_width f64) !Interval` (outward-rounded closed enclosure)
+- Queries: `is_valid() bool`, `lower() f64`, `upper() f64`, `midpoint() f64` (always satisfies `iv.contains(iv.midpoint())`, including subnormal point intervals `[p, p]` and `[-max_f64, max_f64]`), `width() !f64` (rejects overflow), `half_width() !f64` (`(hi - lo) * 0.5`, falling back to `0.5*hi - 0.5*lo` on overflow; succeeds on `[-p, p] -> p` and `[-max_f64, max_f64] -> max_f64`), `contains(x f64) bool`, `overlaps(other Interval) bool`
+- Algebra: `intersect(other Interval) ?Interval`, `hull(other Interval) !Interval`, `add(other Interval) !Interval` (outward-rounded), `sub(other Interval) !Interval` (outward-rounded), `scale(factor f64) !Interval` (outward-rounded; flips bounds when `factor < 0`).
 
 ## `Covariance` (Symmetric PSD `dim x dim`, Single-Owner Heap Type)
 
@@ -53,7 +53,7 @@ relative error margin), so affine unit conversion shifts both endpoints.
   - `add(other Covariance) !Covariance` — independent sum `Sigma_a + Sigma_b`
   - `scale_linear(factor f64) !Covariance` — state scaling `factor * x` -> `factor^2 * Sigma`
   - `propagate_linear(jacobian []f64, out_dim int, cfg CovarianceConfig) !Covariance` — computes `J * Sigma * J^T` for `out_dim x dim` row-major Jacobian `J`
-  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — Cholesky solve `L y = r`, returns `||y||_2^2` via `kernels.numeric.dot_compensated`; rejects singular/non-PD matrices with `err_singular_covariance`
+  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — Cholesky solve `L y = r` (with cancellation-aware singularity detection), returning `||y||_2^2` via `kernels.numeric.dot_compensated` and `||y||_2` via `kernels.numeric.norm_l2`; rejects singular/non-PD matrices with `err_singular_covariance`
   - `clone() Covariance`, `destroy()` (idempotent)
 
 ## `Uncertainty` (Tagged Union, Single-Owner Heap Type)
@@ -71,5 +71,5 @@ relative error margin), so affine unit conversion shifts both endpoints.
   - Scale-normalized weights prevent `std^2` overflow up to `max_f64`.
 - `fuse_covariance_gaussian(mean_a []f64, cov_a Covariance, mean_b []f64, cov_b Covariance, cfg CovarianceConfig) !([]f64, Covariance)`
 - `fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f64, cov_b Covariance, mut dst_mean []f64, cfg CovarianceConfig) !Covariance`
-  - Computes innovation covariance `S = Sigma_a + Sigma_b` (rejecting overflow with `err_overflow` and singular `S` with `err_singular_covariance`), Cholesky solve for Kalman gain `K = Sigma_a * S^{-1}`, fused mean `mean_a + K (mean_b - mean_a)`, and Joseph-form covariance `(I - K) Sigma_a (I - K)^T + K Sigma_b K^T` for numerical symmetry and PSD preservation.
+  - Computes innovation covariance `S = Sigma_a + Sigma_b` (rejecting overflow with `err_overflow` and singular/cancellation-singular `S` with `err_singular_covariance`), Cholesky solve for both Kalman gains `K_a = Sigma_a * S^{-1}` and `K_b = Sigma_b * S^{-1}` (eliminating `I - K_a` cancellation), fused mean `K_b * mean_a + K_a * mean_b`, and Joseph-form covariance `K_b * Sigma_a * K_b^T + K_a * Sigma_b * K_a^T` for numerical symmetry and PSD preservation.
   - `fuse_covariance_gaussian_into` is error-atomic on `dst_mean` (writes `dst_mean` only after all checks and covariance construction succeed).

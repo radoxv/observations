@@ -21,7 +21,7 @@ freshness checking, and estimator model provenance (`ModelRef`). Reuses
 | `err_stale_sample` | `200207` | `timeout` | `require_fresh_at` (`age > max_age`) |
 | `err_invalid_model` | `200208` | `invalid_input` | `ModelConfig.validate`, `new_model`, `new_model_with_config` (invalid name/version or `.unset` method) |
 | `err_overflow` | `200209` | `invalid_input` | `age_at`, `is_fresh_at`, `require_fresh_at` (elapsed delta exceeds `max_i64` nanoseconds) |
-| `err_uninitialized` | `200210` | `invalid_input` | Uninitialized receiver checks |
+| `err_uninitialized` | `200210` | `invalid_input` | Reserved for uninitialized provenance receivers (invalid timestamps report `err_invalid_timestamp`) |
 
 ## Clock Domains & `SampleTime` (0 Heap Allocations)
 
