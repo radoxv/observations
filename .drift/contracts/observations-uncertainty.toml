@@ -12,7 +12,10 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["uncertainty/uncertainty.v", "uncertainty/uncertainty_test.v", "uncertainty/uncertainty_laws_test.v"]
+code = [
+  "uncertainty/uncertainty.v", "uncertainty/uncertainty_test.v",
+  "uncertainty/uncertainty_laws_test.v",
+]
 
 [cases.interval-bounds-midpoint-and-negative-scale-flip]
 at = ["unit"]
@@ -110,3 +113,9 @@ then.error_code = ""
 then.float_output = { eq = 1.2, tol = { abs = 1e-12 } }
 then.float_secondary = { eq = 0.8, tol = { abs = 1e-12 } }
 then.text_output = "m1=2.000000|v1=0.500000"
+
+[approval]
+behavior_ref = "dr2b:dc8d213b89c6"
+assurance_ref = "dr2a:371e63af5a41"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:23:24Z

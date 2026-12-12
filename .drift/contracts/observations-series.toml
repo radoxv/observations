@@ -113,3 +113,9 @@ then.ok = false
 then.error_code = "200409"
 then.category = "invalid_input"
 then.text_output = "dst=[-99,-88]"
+
+[approval]
+behavior_ref = "dr2b:94c460780857"
+assurance_ref = "dr2a:3ffef3dbecaf"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:23:24Z

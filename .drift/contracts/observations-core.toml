@@ -12,7 +12,10 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["observations.v", "observation.v", "estimate.v", "observations_test.v", "observations_laws_test.v"]
+code = [
+  "observations.v", "observation.v", "estimate.v", "observations_test.v",
+  "observations_laws_test.v",
+]
 
 [cases.observation-require-fresh-accepts-valid-reading]
 at = ["unit"]
@@ -97,7 +100,7 @@ when.float_arg = 4.0
 then.ok = true
 then.error_code = ""
 then.float_output = { eq = 2.5, tol = { abs = 1e-12 } }
-then.float_secondary = { eq = 4e-6, tol = { abs = 1e-15 } }
+then.float_secondary = { eq = 0.000004, tol = { abs = 1e-15 } }
 
 [cases.estimate-scalar-rejects-multidim-covariance]
 at = ["unit"]
@@ -125,3 +128,9 @@ then.error_code = ""
 then.float_output = { eq = 1000.0, tol = { abs = 1e-9 } }
 then.bool_output = true
 then.text_output = "status=uncertain|oldest_ts=true"
+
+[approval]
+behavior_ref = "dr2b:513014f41ab9"
+assurance_ref = "dr2a:9daf382c3ceb"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T12:23:24Z
