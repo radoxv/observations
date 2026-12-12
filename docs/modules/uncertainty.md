@@ -1,0 +1,75 @@
+# Module `observations.uncertainty`
+
+Explicit non-scalar uncertainty representation and propagation: scalar standard
+deviation, closed interval enclosure `[lo, hi]`, symmetric positive
+semi-definite `N x N` covariance matrices, Cholesky Mahalanobis distance,
+linear Jacobian propagation `J * Sigma * J^T`, and scalar/multivariate Gaussian
+fusion.
+
+- **Import:** `import observations.uncertainty`
+- **Dependencies:** `base.errors`, `kernels`, `kernels.numeric`, `math`
+- **Error code block:** `200300..200399`
+
+## Constants & Error Codes
+
+- `pub const max_covariance_dim = 64`
+
+| Constant | Code | `base.errors.Code` | Raised by |
+| --- | --- | --- | --- |
+| `err_invalid_kind` | `200301` | `invalid_input` | Invalid/unset `UncertaintyKind` |
+| `err_nan_or_inf` | `200302` | `invalid_input` | Non-finite inputs (`NaN`/`±Inf`) in `Interval`, `Covariance`, `Uncertainty`, or fusion |
+| `err_negative_uncertainty` | `200303` | `invalid_input` | Negative `half_width`, `sigma`, `variance`, or diagonal variance |
+| `err_invalid_interval` | `200304` | `invalid_input` | `new_interval` (`lo > hi`) or invalid `Interval` passed to `from_interval` |
+| `err_invalid_dimension` | `200305` | `invalid_input` | `dim < 1 || dim > max_covariance_dim`, `out_dim < 1 || out_dim > max_covariance_dim`, or out-of-bounds `(row, col)` / `i` |
+| `err_not_symmetric` | `200306` | `invalid_input` | `new_covariance` (`|M[i,j] - M[j,i]| > cfg.sym_tol`) |
+| `err_not_psd` | `200307` | `invalid_input` | `new_covariance` / `propagate_linear` / `fuse_covariance_gaussian*` (negative diagonal, Cauchy-Schwarz violation, pivot `< -cfg.psd_tol`, or residual block entry `|A[i,j]| > cfg.psd_tol` on rank termination) |
+| `err_singular_covariance` | `200308` | `invalid_input` | `mahalanobis_sq` / `mahalanobis` (non-PD `c`) or `fuse_covariance_gaussian*` (singular innovation `S = Sigma_a + Sigma_b`) |
+| `err_dimension_mismatch` | `200309` | `invalid_input` | Slice length mismatch (`row_major`, `residual`, `jacobian`, `dst`, `mean_a`/`mean_b`) or mismatched matrix dimensions in `add`/`combine_independent`/`fuse_*` |
+| `err_kind_mismatch` | `200310` | `invalid_input` | `std_dev`/`variance`/`interval`/`covariance_copy`/`to_covariance`/`variance_at`/`combine_independent` on incompatible `UncertaintyKind` (or multi-dim covariance for 1D `std_dev`/`variance`) |
+| `err_uninitialized` | `200311` | `invalid_input` | Operations on invalid/zero-value `Interval`, `Covariance`, or `Uncertainty` |
+| `err_overflow` | `200312` | `invalid_input` | Finite arithmetic overflow (`width`, `add`, `sub`, `scale`, `scale_linear`, `propagate_linear`, `fuse_*` intermediate overflow) |
+| `err_invalid_tolerance` | `200313` | `invalid_input` | `CovarianceConfig.validate`, `is_positive_definite` (non-finite or `< 0.0` tolerance) |
+| `err_zero_variance` | `200314` | `invalid_input` | `fuse_scalar_gaussian` (`std_a == 0.0` or `std_b == 0.0`) |
+
+## `Interval` (Closed Absolute Enclosure `[lo, hi]`, 0 Heap Allocations)
+
+An `Interval` represents an **absolute physical enclosure** of the value (not a
+relative error margin), so affine unit conversion shifts both endpoints.
+
+- Constructors: `new_interval(lo f64, hi f64) !Interval`, `from_center_half_width(center f64, half_width f64) !Interval`
+- Queries: `is_valid() bool`, `lower() f64`, `upper() f64`, `midpoint() f64` (always satisfies `iv.contains(iv.midpoint())`, including subnormal point intervals `[p, p]` and `[-max_f64, max_f64]`), `width() !f64` (rejects overflow), `half_width() !f64` (`0.5*hi - 0.5*lo`, succeeds on `[-max_f64, max_f64] -> max_f64`), `contains(x f64) bool`, `overlaps(other Interval) bool`
+- Algebra: `intersect(other Interval) ?Interval`, `hull(other Interval) !Interval`, `add(other Interval) !Interval`, `sub(other Interval) !Interval`, `scale(factor f64) !Interval` (flips bounds when `factor < 0`).
+
+## `Covariance` (Symmetric PSD `dim x dim`, Single-Owner Heap Type)
+
+- **`CovarianceConfig`** (`sym_tol f64`, `psd_tol f64` in absolute variance units) with `validate() !` (both finite and `>= 0.0`; `0.0` enforces exact symmetry and exact non-negative pivots + exact zero residual block).
+- Constructors:
+  - `new_covariance(dim int, row_major []f64, cfg CovarianceConfig) !Covariance` — validates `1 <= dim <= max_covariance_dim`, `row_major.len == dim * dim`, finite entries, `|M[i,j] - M[j,i]| <= cfg.sym_tol` (stores overflow-safe exact symmetric average `a == b ? a : a*0.5 + b*0.5`), diagonal `>= 0.0`, Cauchy-Schwarz consistency, and pivoted Cholesky PSD verification (no pivot `< -cfg.psd_tol`, and on rank termination `p <= cfg.psd_tol` every remaining diagonal and off-diagonal entry in the trailing block must satisfy `|A[i,j]| <= cfg.psd_tol`).
+  - `new_diagonal_covariance(variances []f64) !Covariance`
+  - `new_isotropic_covariance(dim int, variance f64) !Covariance`
+- Queries & Operations:
+  - `is_valid() bool`, `dim() int`, `at(row int, col int) !f64`, `variance_at(i int) !f64`, `std_dev_at(i int) !f64`, `trace() !f64`, `copy_into(mut dst []f64) !int`
+  - `is_positive_definite(tol f64) !bool`
+  - `add(other Covariance) !Covariance` — independent sum `Sigma_a + Sigma_b`
+  - `scale_linear(factor f64) !Covariance` — state scaling `factor * x` -> `factor^2 * Sigma`
+  - `propagate_linear(jacobian []f64, out_dim int, cfg CovarianceConfig) !Covariance` — computes `J * Sigma * J^T` for `out_dim x dim` row-major Jacobian `J`
+  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — Cholesky solve `L y = r`, returns `||y||_2^2` via `kernels.numeric.dot_compensated`; rejects singular/non-PD matrices with `err_singular_covariance`
+  - `clone() Covariance`, `destroy()` (idempotent)
+
+## `Uncertainty` (Tagged Union, Single-Owner Heap Type)
+
+- **`UncertaintyKind`**: `.unset`, `.scalar_std_dev`, `.interval`, `.covariance`
+- Constructors: `from_std_dev(sigma f64) !Uncertainty`, `from_variance(variance f64) !Uncertainty`, `from_interval(iv Interval) !Uncertainty`, `from_covariance(cov Covariance) !Uncertainty` (clones `cov`)
+- Queries: `is_valid() bool`, `kind() UncertaintyKind`, `dim() int`, `std_dev() !f64` (`.scalar_std_dev` or 1x1 `.covariance`), `variance() !f64`, `interval() !Interval`, `covariance_copy() !Covariance`, `to_covariance() !Covariance` (`.covariance` or 1x1 from `.scalar_std_dev`), `variance_at(i int) !f64`
+- Operations: `scale_linear(factor f64) !Uncertainty`, `combine_independent(other Uncertainty) !Uncertainty` (`hypot` for scalar std_dev, Minkowski `add` for interval, matrix `add` for covariance)
+- Lifecycle: `clone() Uncertainty`, `destroy()` (idempotent)
+
+## Independent Gaussian Fusion
+
+- `fuse_scalar_gaussian(mean_a f64, std_a f64, mean_b f64, std_b f64) !(f64, f64)`
+  - Requires finite inputs and `std_a > 0`, `std_b > 0` (rejects `std == 0` with `err_zero_variance`, `std < 0` with `err_negative_uncertainty`).
+  - Scale-normalized weights prevent `std^2` overflow up to `max_f64`.
+- `fuse_covariance_gaussian(mean_a []f64, cov_a Covariance, mean_b []f64, cov_b Covariance, cfg CovarianceConfig) !([]f64, Covariance)`
+- `fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f64, cov_b Covariance, mut dst_mean []f64, cfg CovarianceConfig) !Covariance`
+  - Computes innovation covariance `S = Sigma_a + Sigma_b` (rejecting overflow with `err_overflow` and singular `S` with `err_singular_covariance`), Cholesky solve for Kalman gain `K = Sigma_a * S^{-1}`, fused mean `mean_a + K (mean_b - mean_a)`, and Joseph-form covariance `(I - K) Sigma_a (I - K)^T + K Sigma_b K^T` for numerical symmetry and PSD preservation.
+  - `fuse_covariance_gaussian_into` is error-atomic on `dst_mean` (writes `dst_mean` only after all checks and covariance construction succeed).

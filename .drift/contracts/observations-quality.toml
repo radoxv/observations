@@ -1,0 +1,101 @@
+drift = "0.3"
+id = "observations-quality"
+intent = "Verify Quality status/reason consistency, separation of unknown/bad from value-bearing readings, UsabilityPolicy enforcement, severity-monotonic mark_stale, and bounded join-semilattice combine in observations.quality."
+
+[use]
+profile = "observations-api@1"
+
+[scope]
+surface = "observations.quality"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["quality/quality.v", "quality/quality_test.v", "quality/quality_laws_test.v"]
+
+[cases.valid-quality-nominal-and-flags]
+at = ["unit"]
+writes = []
+when.operation = "valid_with_flags"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 1
+
+[cases.unknown-and-bad-have-no-value]
+at = ["unit"]
+writes = []
+when.operation = "absent_have_no_value"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+then.text_output = "unknown=4|bad=5"
+
+[cases.inconsistent-valid-with-fault-reason-rejected]
+at = ["unit"]
+writes = []
+when.operation = "invalid_status_reason_pair"
+then.ok = false
+then.error_code = "200102"
+then.category = "invalid_input"
+
+[cases.unset-status-rejected]
+at = ["unit"]
+writes = []
+when.operation = "unset_status"
+then.ok = false
+then.error_code = "200101"
+then.category = "invalid_input"
+
+[cases.unknown-flag-bits-rejected]
+at = ["unit"]
+writes = []
+when.operation = "unknown_flags"
+then.ok = false
+then.error_code = "200105"
+then.category = "invalid_input"
+
+[cases.usability-policy-matrix-all-four-policies]
+at = ["unit"]
+writes = []
+when.operation = "usability_matrix_4x5"
+then.ok = true
+then.error_code = ""
+then.text_output = "vo=10000|au=11000|as=10100|ad=11100"
+
+[cases.usability-policy-unset-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "unset_usability_policy"
+then.ok = false
+then.error_code = "200103"
+then.category = "invalid_input"
+
+[cases.mark-stale-preserves-higher-severity-and-rejects-ok-reason]
+at = ["unit"]
+writes = []
+when.operation = "mark_stale_monotonic"
+then.ok = true
+then.error_code = ""
+then.text_output = "valid->stale|unknown->unknown|bad->bad|ok_err=200102"
+
+[cases.combine-semilattice-identity-and-commutativity]
+at = ["unit"]
+writes = []
+when.operation = "combine_semilattice"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 3
+
+[cases.combine-uninitialized-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "combine_uninitialized"
+then.ok = false
+then.error_code = "200104"
+then.category = "invalid_input"

@@ -1,0 +1,112 @@
+drift = "0.3"
+id = "observations-uncertainty"
+intent = "Verify closed Interval algebra and negative-scale bound flipping, Covariance symmetry and pivoted-Cholesky PSD validation, Mahalanobis quadratic form and singular rejection, linear Jacobian propagation, explicit UncertaintyKind separation, overflow-safe scalar Gaussian fusion, and Joseph-form multivariate Gaussian fusion in observations.uncertainty."
+
+[use]
+profile = "observations-api@1"
+
+[scope]
+surface = "observations.uncertainty"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["uncertainty/uncertainty.v", "uncertainty/uncertainty_test.v", "uncertainty/uncertainty_laws_test.v"]
+
+[cases.interval-bounds-midpoint-and-negative-scale-flip]
+at = ["unit"]
+writes = []
+when.operation = "interval_negative_scale"
+when.float_input = 1.0
+when.float_arg = 4.0
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = -8.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = -2.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+
+[cases.interval-reversed-bounds-rejected]
+at = ["unit"]
+writes = []
+when.operation = "interval_reversed"
+then.ok = false
+then.error_code = "200304"
+then.category = "invalid_input"
+
+[cases.interval-nan-bound-rejected]
+at = ["unit"]
+writes = []
+when.operation = "interval_nan"
+then.ok = false
+then.error_code = "200302"
+then.category = "invalid_input"
+
+[cases.covariance-asymmetric-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cov_asymmetric"
+then.ok = false
+then.error_code = "200306"
+then.category = "invalid_input"
+
+[cases.covariance-non-psd-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cov_non_psd"
+then.ok = false
+then.error_code = "200307"
+then.category = "invalid_input"
+
+[cases.covariance-mahalanobis-matches-analytic-2x2]
+at = ["unit"]
+writes = []
+when.operation = "cov_mahalanobis_2x2"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 2.0, tol = { abs = 1e-12 } }
+
+[cases.covariance-singular-mahalanobis-rejected]
+at = ["unit"]
+writes = []
+when.operation = "cov_singular_mahalanobis"
+then.ok = false
+then.error_code = "200308"
+then.category = "invalid_input"
+
+[cases.covariance-linear-jacobian-propagation]
+at = ["unit"]
+writes = []
+when.operation = "cov_propagate_linear"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 14.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 5.0, tol = { abs = 1e-12 } }
+
+[cases.uncertainty-kind-mismatch-interval-vs-std-dev-rejected]
+at = ["unit"]
+writes = []
+when.operation = "kind_mismatch"
+then.ok = false
+then.error_code = "200310"
+then.category = "invalid_input"
+
+[cases.scalar-gaussian-fusion-analytic-and-large-scale]
+at = ["unit"]
+writes = []
+when.operation = "fuse_scalar_analytic_and_large"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 12.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 1.7888543819998317, tol = { abs = 1e-12 } }
+then.bool_output = true
+
+[cases.covariance-gaussian-fusion-joseph-form-matches-analytic]
+at = ["unit"]
+writes = []
+when.operation = "fuse_cov_joseph_analytic"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 1.2, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 0.8, tol = { abs = 1e-12 } }
+then.text_output = "m1=2.000000|v1=0.500000"

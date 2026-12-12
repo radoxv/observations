@@ -1,0 +1,110 @@
+drift = "0.3"
+id = "observations-provenance"
+intent = "Verify clock-domain-isolated SampleTime age and freshness checks, strict domain mismatch and future-sample rejection, Source identity and optional sequence(0) vs none separation, and mandatory ModelRef validation in observations.provenance."
+
+[use]
+profile = "observations-api@1"
+
+[scope]
+surface = "observations.provenance"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["provenance/provenance.v", "provenance/provenance_test.v", "provenance/provenance_laws_test.v"]
+
+[cases.manual-clock-sample-time-age-and-freshness]
+at = ["unit"]
+writes = []
+when.operation = "manual_fresh_age"
+when.int_input = 40
+when.int_limit = 100
+then.ok = true
+then.error_code = ""
+then.int_output = 40
+then.bool_output = true
+
+[cases.stale-sample-rejected-by-require-fresh]
+at = ["unit"]
+writes = []
+when.operation = "manual_stale_rejected"
+when.int_input = 150
+when.int_limit = 100
+then.ok = false
+then.error_code = "200207"
+then.category = "timeout"
+
+[cases.future-sample-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "future_sample_rejected"
+then.ok = false
+then.error_code = "200205"
+then.category = "invalid_input"
+
+[cases.clock-domain-mismatch-manual-vs-wall-rejected]
+at = ["unit"]
+writes = []
+when.operation = "domain_mismatch_manual_wall"
+then.ok = false
+then.error_code = "200204"
+then.category = "conflict"
+
+[cases.distinct-manual-clock-domains-rejected]
+at = ["unit"]
+writes = []
+when.operation = "domain_mismatch_two_manuals"
+then.ok = false
+then.error_code = "200204"
+then.category = "conflict"
+
+[cases.external-device-clock-zero-id-rejected]
+at = ["unit"]
+writes = []
+when.operation = "device_clock_zero_id"
+then.ok = false
+then.error_code = "200202"
+then.category = "invalid_input"
+
+[cases.negative-freshness-limit-rejected]
+at = ["unit"]
+writes = []
+when.operation = "negative_max_age"
+then.ok = false
+then.error_code = "200206"
+then.category = "invalid_input"
+
+[cases.age-overflow-above-max-i64-rejected]
+at = ["unit"]
+writes = []
+when.operation = "age_overflow"
+then.ok = false
+then.error_code = "200209"
+then.category = "invalid_input"
+
+[cases.source-valid-identity-and-equals]
+at = ["unit"]
+writes = []
+when.operation = "source_identity"
+when.text_arg = "robot/imu-0"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "id=robot/imu-0|frame=imu_link|ch=/imu/raw"
+
+[cases.source-empty-rejected]
+at = ["unit"]
+writes = []
+when.operation = "source_empty"
+then.ok = false
+then.error_code = "200201"
+then.category = "invalid_input"
+
+[cases.model-ref-unset-method-rejected]
+at = ["unit"]
+writes = []
+when.operation = "model_unset_method"
+then.ok = false
+then.error_code = "200208"
+then.category = "invalid_input"

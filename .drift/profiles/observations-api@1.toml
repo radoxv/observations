@@ -1,0 +1,22 @@
+drift = "0.3"
+profile = "observations-api@1"
+
+[schema.when]
+operation = { type = "string" }
+text_arg = { type = "string" }
+int_input = { type = "int" }
+int_limit = { type = "int" }
+float_input = { type = "num" }
+float_arg = { type = "num" }
+
+[schema.then]
+ok = { type = "bool", ptr = "/ok" }
+error_code = { type = "string", ptr = "/error_code" }
+category = { type = "string", ptr = "/category" }
+int_output = { type = "int", ptr = "/int_output" }
+int_secondary = { type = "int", ptr = "/int_secondary" }
+float_output = { type = "num", ptr = "/float_output" }
+float_secondary = { type = "num", ptr = "/float_secondary" }
+bool_output = { type = "bool", ptr = "/bool_output" }
+bool_secondary = { type = "bool", ptr = "/bool_secondary" }
+text_output = { type = "string", ptr = "/text_output" }

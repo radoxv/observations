@@ -1,0 +1,115 @@
+drift = "0.3"
+id = "observations-series"
+intent = "Verify bounded Window[T] error-atomic overflow/order/domain/unit enforcement, freshness pruning, SeriesSummary conservation law, Welford estimate_mean_f64 statistical reduction, and error-atomic collect_fresh_values_into in observations.series."
+
+[use]
+profile = "observations-api@1"
+
+[scope]
+surface = "observations.series"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["series/series.v", "series/series_test.v", "series/series_laws_test.v"]
+
+[cases.window-reject-overflow-is-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "window_reject_overflow"
+then.ok = false
+then.error_code = "200403"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.text_output = "fifo=[10,20]"
+
+[cases.window-overwrite-oldest-tracks-evictions-and-fifo]
+at = ["unit"]
+writes = []
+when.operation = "window_overwrite_oldest"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.float_output = { eq = 20.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+
+[cases.window-order-policy-rejects-non-monotonic-sample]
+at = ["unit"]
+writes = []
+when.operation = "window_non_monotonic_rejected"
+then.ok = false
+then.error_code = "200405"
+then.category = "invalid_input"
+then.int_output = 1
+
+[cases.window-unit-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "window_unit_mismatch"
+then.ok = false
+then.error_code = "200406"
+then.category = "invalid_input"
+
+[cases.window-clock-domain-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "window_domain_mismatch"
+then.ok = false
+then.error_code = "200404"
+then.category = "conflict"
+
+[cases.window-prune-older-than-evicts-stale]
+at = ["unit"]
+writes = []
+when.operation = "window_prune_stale"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.window-prune-future-sample-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "window_prune_future"
+then.ok = false
+then.error_code = "200413"
+then.category = "invalid_input"
+then.int_output = 2
+then.text_output = "fifo=[10,20]"
+
+[cases.summarize-conservation-precedence-across-overlapping-conditions]
+at = ["unit"]
+writes = []
+when.operation = "summarize_conservation"
+then.ok = true
+then.error_code = ""
+then.text_output = "total=6|usable=2|absent=2|stale=1|rej=1"
+
+[cases.estimate-mean-sample-std-dev-standard-error-and-oldest-time]
+at = ["unit"]
+writes = []
+when.operation = "estimate_mean_stats"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 20.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 5.773502691896258, tol = { abs = 1e-12 } }
+then.text_output = "sd=10.000000|oldest_ts=true"
+
+[cases.estimate-mean-insufficient-samples-rejected]
+at = ["unit"]
+writes = []
+when.operation = "estimate_mean_insufficient"
+then.ok = false
+then.error_code = "200407"
+then.category = "invalid_input"
+
+[cases.collect-fresh-values-into-error-atomic-on-small-dst]
+at = ["unit"]
+writes = []
+when.operation = "collect_into_small_dst"
+then.ok = false
+then.error_code = "200409"
+then.category = "invalid_input"
+then.text_output = "dst=[-99,-88]"
