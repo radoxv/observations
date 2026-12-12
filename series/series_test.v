@@ -890,3 +890,36 @@ fn test_estimate_mean_unordered_non_first_oldest() ! {
 	assert est.sample_time().compare_in_domain(t10)! == 0
 	assert est.age_at(t50)! == 40 * time.millisecond
 }
+
+fn test_countergreen_window_linear_scale_mismatch() ! {
+	mut mc := make_manual_clock()!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	mut src := provenance.new_source('sensor/dist-cg')!
+	defer {
+		src.destroy()
+	}
+	mut win := new_window[f64](WindowConfig{
+		capacity:      4
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_meter()
+	})!
+	defer {
+		win.destroy()
+	}
+	// Same dimension (length) and offset (0.0), different scale (km vs m) -> err_unit_mismatch
+	mut obs_km := observations.new_observation[f64](1.0, src, t0, units.unit_kilometer(),
+		quality.valid())!
+	defer {
+		obs_km.destroy()
+	}
+	if _ := win.push(obs_km) {
+		assert false
+	} else {
+		expect_err_code(err, err_unit_mismatch, .invalid_input)
+	}
+	assert win.len() == 0
+}

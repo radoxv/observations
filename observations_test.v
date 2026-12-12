@@ -656,3 +656,87 @@ fn test_common_offset_and_extreme_scale_interval_conversion() ! {
 	assert iv_ext.lower() == 0.0
 	assert math.abs(iv_ext.upper() - 1e200) / 1e200 < 1e-12
 }
+
+fn test_countergreen_quantity_offset_and_sequence_preservation() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	mc.advance(200 * time.millisecond)!
+	t_late := provenance.from_instant(mc.monotonic_now()!)!
+	mut src := provenance.new_source('sensor/temp-cg')!
+	defer {
+		src.destroy()
+	}
+	mut mdl := provenance.new_model('cg_model', '1.0', .direct_measurement)!
+	defer {
+		mdl.destroy()
+	}
+	mut unc := uncertainty.from_std_dev(0.25)!
+	defer {
+		unc.destroy()
+	}
+
+	// Same dimension and scale (1.0), different affine offset (Kelvin vs Celsius) -> err_unit_mismatch
+	q_kelvin := units.new_quantity(298.15, units.unit_kelvin())!
+	if mut o := observations.new_observation[units.Quantity](q_kelvin, src, t0, units.unit_celsius(),
+		quality.valid())
+	{
+		o.destroy()
+		assert false
+	} else {
+		assert_err(err, observations.err_unit_mismatch, .invalid_input)
+	}
+	if mut e := observations.new_estimate[units.Quantity](q_kelvin, src, mdl, t0,
+		units.unit_celsius(), quality.valid(), unc)
+	{
+		e.destroy()
+		assert false
+	} else {
+		assert_err(err, observations.err_unit_mismatch, .invalid_input)
+	}
+
+	// convert_observation_f64 and evaluate_freshness must preserve sequence() (0 and non-zero)
+	mut obs_raw := observations.new_observation_with_uncertainty[f64](25.0, src, t0,
+		units.unit_celsius(), quality.valid(), unc)!
+	defer {
+		obs_raw.destroy()
+	}
+	mut obs_seq := obs_raw.with_sequence(42)!
+	defer {
+		obs_seq.destroy()
+	}
+	mut conv := observations.convert_observation_f64(obs_seq, units.unit_kelvin())!
+	defer {
+		conv.destroy()
+	}
+	assert conv.sequence() or { u64(999) } == u64(42)
+
+	mut evaluated := obs_seq.evaluate_freshness(t_late, 50 * time.millisecond)!
+	defer {
+		evaluated.destroy()
+	}
+	assert evaluated.quality().is_stale()
+	assert evaluated.sequence() or { u64(999) } == u64(42)
+	assert evaluated.has_uncertainty()
+
+	// Absent observation/estimate conversion preserves absence on compatible units and rejects mismatch
+	mut abs_obs := observations.new_absent_observation[f64](src, t0, units.unit_celsius(),
+		quality.unknown(.no_data)!)!
+	defer {
+		abs_obs.destroy()
+	}
+	mut abs_conv := observations.convert_observation_f64(abs_obs, units.unit_kelvin())!
+	defer {
+		abs_conv.destroy()
+	}
+	assert !abs_conv.has_value()
+	assert abs_conv.value() == none
+	if mut bad_c := observations.convert_observation_f64(abs_obs, units.unit_meter()) {
+		bad_c.destroy()
+		assert false
+	} else {
+		assert_err(err, observations.err_unit_mismatch, .invalid_input)
+	}
+}
