@@ -30,6 +30,11 @@ Module {
 }
 ```
 
+For verified multi-module installation from pinned release tarballs, see the
+[organization distribution guide](https://github.com/radoxv/.github/blob/main/README.md#ecosystem-bill-of-materials-bom-and-clean-room-smoke-test)
+([`ecosystem/versions.json`](https://github.com/radoxv/.github/blob/main/ecosystem/versions.json)
+and [`tools/bootstrap_vmodules.py`](https://github.com/radoxv/.github/blob/main/tools/bootstrap_vmodules.py)).
+
 ## Quick Start
 
 Record a reading with standard-deviation uncertainty, verify freshness on a
