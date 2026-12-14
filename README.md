@@ -106,7 +106,7 @@ leak-free with `make lsan`).
 | [Quality](docs/modules/quality.md) | `import observations.quality` | `Status` (`valid`/`uncertain`/`stale`/`unknown`/`bad`), `Reason`, `UsabilityPolicy`, semilattice `combine` |
 | [Provenance](docs/modules/provenance.md) | `import observations.provenance` | `ClockDomain`, `SampleTime`, `Source`/`SourceView`, `ModelRef`/`ModelView` |
 | [Uncertainty](docs/modules/uncertainty.md) | `import observations.uncertainty` | `Interval`, symmetric PSD `Covariance`, Mahalanobis distance, linear propagation, Gaussian fusion |
-| [Series](docs/modules/series.md) | `import observations.series` | Bounded `Window[T]` ring, `prune_older_than`, `SeriesSummary`, `estimate_mean_f64` |
+| [Series](docs/modules/series.md) | `import observations.series` | Bounded `Window[T]` ring, `prune_older_than`, `SeriesSummary`, `estimate_mean_f64`, `SlidingMedian` |
 
 ## Documentation
 
@@ -118,8 +118,8 @@ leak-free with `make lsan`).
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 55
-cases, all owner-approved). Install `base`, `memory`, and `kernels` in
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 60
+cases). Install `base`, `memory`, and `kernels` in
 `~/.vmodules` or as sibling checkouts.
 
 ```sh

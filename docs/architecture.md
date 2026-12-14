@@ -52,7 +52,7 @@ DRIFT (`drift_v`) is strictly excluded from production code and resides only in
 | `observations.quality` | `200100..200199` | `Status`, `Reason`, diagnostic flags, `UsabilityPolicy`, `Quality` |
 | `observations.provenance` | `200200..200299` | `ClockDomain`, `SampleTime`, `Source`, `ModelRef` |
 | `observations.uncertainty` | `200300..200399` | `Interval`, `Covariance`, `Uncertainty`, Cholesky/Mahalanobis, Gaussian fusion |
-| `observations.series` | `200400..200499` | `Window[T]`, `WindowConfig`, `ReductionConfig`, `summarize_f64`, `estimate_mean_f64` |
+| `observations.series` | `200400..200499` | `Window[T]`, `WindowConfig`, `ReductionConfig`, `summarize_f64`, `estimate_mean_f64`, `SlidingMedian`, `SlidingMedianConfig`, `MedianSlot` |
 | Reserved | `200500..202999` | Future `observations` extensions |
 
 All errors are created via `base.errors.new_literal(code, category, literal_message)`

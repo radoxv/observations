@@ -2,8 +2,9 @@
 
 Bounded telemetry observation windows (`Window[T]`) with explicit overflow and
 ordering policies, freshness pruning, conservation-checked `SeriesSummary`,
-statistical `Estimate[f64]` reduction via `kernels.stats.Moments`, and
-error-atomic `collect_fresh_values_into`.
+statistical `Estimate[f64]` reduction via `kernels.stats.Moments`,
+error-atomic `collect_fresh_values_into`, and bounded `O(log W)` running median
+(`SlidingMedian`) backed by two indexed binary heaps.
 
 - **Import:** `import observations.series`
 - **Dependencies:** `observations`, `observations.quality`, `observations.provenance`, `observations.uncertainty`, `base.errors`, `base.clock`, `kernels`, `kernels.units`, `kernels.stats`, `math`, `time`
@@ -18,20 +19,22 @@ error-atomic `collect_fresh_values_into`.
 
 | Constant | Code | `base.errors.Code` | Raised by |
 | --- | --- | --- | --- |
-| `err_invalid_config` | `200401` | `invalid_input` | `WindowConfig.validate`, `new_window`, `ReductionConfig.validate`, `estimate_mean_f64` |
-| `err_uninitialized` | `200402` | `invalid_input` | `push`, `prune_older_than`, `summarize_f64`, `estimate_mean_f64`, `collect_fresh_values_into` on invalid `Window[T]` |
+| `err_invalid_config` | `200401` | `invalid_input` | `WindowConfig.validate`, `new_window`, `ReductionConfig.validate`, `estimate_mean_f64`, `SlidingMedianConfig.validate`, `new_sliding_median` |
+| `err_uninitialized` | `200402` | `invalid_input` | Operations on invalid/destroyed `Window[T]` or `SlidingMedian` |
 | `err_window_full` | `200403` | `limit_exceeded` | `Window.push` when full under `OverflowPolicy.reject` |
 | `err_clock_domain_mismatch` | `200404` | `conflict` | `push`, `prune_older_than`, `summarize_f64`, `estimate_mean_f64`, `collect_fresh_values_into` on mismatched clock domain |
 | `err_non_monotonic_time` | `200405` | `invalid_input` | `Window.push` when `OrderPolicy` (`.non_decreasing` / `.strictly_increasing`) is violated |
 | `err_unit_mismatch` | `200406` | `invalid_input` | `Window.push` when `obs.unit()` differs from `expected_unit` (dim, scale, or offset) |
-| `err_insufficient_samples` | `200407` | `invalid_input` | `estimate_mean_f64` when `usable_count < cfg.min_samples` |
+| `err_insufficient_samples` | `200407` | `invalid_input` | `estimate_mean_f64` when `usable_count < cfg.min_samples`; `SlidingMedian.median` on empty window |
 | `err_invalid_observation` | `200408` | `invalid_input` | `Window.push` on invalid `Observation[T]` |
 | `err_out_of_bounds` | `200409` | `invalid_input` | `collect_fresh_values_into` when `usable_count > dst.len` |
 | `err_invalid_policy` | `200410` | `invalid_input` | `prune_older_than` (`max_age < 0` or invalid `now`), `summarize_f64`, `estimate_mean_f64`, `collect_fresh_values_into` (invalid `ReadPolicy` or invalid `now`) |
 | `err_invalid_model` | `200411` | `invalid_input` | `estimate_mean_f64` on invalid `ModelRef` |
 | `err_invalid_source` | `200412` | `invalid_input` | `estimate_mean_f64` on invalid `Source` |
 | `err_future_observation` | `200413` | `invalid_input` | `prune_older_than`, `summarize_f64`, `estimate_mean_f64`, `collect_fresh_values_into` when any entry has `at > now` |
-| `err_overflow` | `200414` | `invalid_input` | `prune_older_than`, `summarize_f64`, `estimate_mean_f64`, `collect_fresh_values_into` (age delta `> max_i64` ns or non-finite moments overflow) |
+| `err_overflow` | `200414` | `invalid_input` | `prune_older_than`, `summarize_f64`, `estimate_mean_f64`, `collect_fresh_values_into` (age delta `> max_i64` ns or non-finite moments overflow); `SlidingMedian.push*` generation counter overflow |
+| `err_nan_or_inf` | `200415` | `invalid_input` | `SlidingMedian.push` / `push_slot` on `NaN` or `±Inf` input |
+| `err_invalid_slot` | `200416` | `invalid_input` | `SlidingMedian.remove` / `value_of` on invalid, evicted, cleared, or wrong-generation `MedianSlot` |
 
 ## Policies & Configs (`.unset` Fails Closed, Explicit `.validate() !`)
 
@@ -73,3 +76,18 @@ error-atomic `collect_fresh_values_into`.
   - Feeds fresh usable readings into `kernels.stats.Moments` (`.reject` NaN policy), combines qualities via `quality.combine`, checks `usable_count >= cfg.min_samples` (`err_insufficient_samples`), attaches uncertainty per `cfg.uncertainty_mode`, and sets the returned `Estimate`'s `SampleTime` to the **oldest contributing usable sample** (freshness monotonicity).
 - `collect_fresh_values_into[T](win &Window[T], now provenance.SampleTime, mut dst []T, policy observations.ReadPolicy) !int`
   - Canonical `*_into(inputs..., mut dst, policy)` order. Two-phase validation ensures the **entire** `dst` buffer is untouched on domain mismatch, future sample, age overflow, invalid policy, or `usable > dst.len` (`err_out_of_bounds`).
+
+## `SlidingMedian` (Bounded `O(log W)` Two-Heap Running Median)
+
+- **`SlidingMedianConfig`**: `window_size int` (`1..max_window_capacity`); zero value fails closed via `validate() !` (`err_invalid_config`).
+- **`MedianSlot`** (pure value handle, 0 heap allocs): opaque, instance-local generational handle (`is_valid() bool`, `slot_index() int`, `generation() u64`, `equals(other MedianSlot) bool`). Zero value fails closed (`is_valid() == false`, `slot_index() == -1`, `generation() == 0`). Remains stable across heap swaps, rebalancing, and unrelated evictions within the issuing `SlidingMedian` instance; becomes permanently invalid once its entry is evicted, removed, or cleared. Not isolated across distinct `SlidingMedian` instances.
+- **`SlidingMedian`** (non-copyable single-owner bounded container, zero post-init heap allocations):
+  - `new_sliding_median(cfg SlidingMedianConfig) !SlidingMedian` — pre-allocates the fixed-capacity slot table, lower max-heap, upper min-heap, and free-slot stack.
+  - `is_valid() bool`, `len() int`, `cap() int`, `is_empty() bool`, `is_full() bool`, `evicted_count() u64`
+  - `median() !f64` — `O(1)` query. Odd count returns the exact central sample; even count returns the correctly rounded (0.5 ULP), coordinate-wise monotonic, overflow-safe IEEE-754 binary64 midpoint (`(lo + hi) * 0.5` when finite, falling back to `0.5*lo + 0.5*hi` only on same-sign sum overflow — exact on subnormals, `[-1e308, +1e308]`, and `[-max_f64, +max_f64]`). Rejects uninitialized (`err_uninitialized`) or empty (`err_insufficient_samples`) windows.
+  - `push(val f64) !` / `push_slot(val f64) !MedianSlot` — `O(log W)` insert with automatic oldest-entry FIFO eviction when `len() == cap()` (in-place slot reuse + root-boundary rebalance). Error-atomic: rejects uninitialized state (`err_uninitialized`), `NaN`/`±Inf` (`err_nan_or_inf`), or generation counter exhaustion (`err_overflow`) without mutating live state.
+  - `contains_slot(slot MedianSlot) bool`, `value_of(slot MedianSlot) !f64` — `O(1)` generational handle check and lookup (`err_invalid_slot` on stale/evicted/invalid handles).
+  - `pop_oldest() ?f64` — `O(log W)` removes and returns the oldest active sample, or `none` if empty/uninitialized.
+  - `remove(slot MedianSlot) !` — `O(log W)` removes any active interior or boundary entry by generational handle, maintaining `slot <-> heap_pos` back-pointers and `|lo| - |hi| in {0, 1}`. Error-atomic on invalid/stale handles (`err_invalid_slot`).
+  - `clear()` — `O(len)` resets active entries, invalidates all previously issued `MedianSlot` handles (monotonic generation counter is preserved), retains backing capacity, and preserves lifetime `evicted_count()`.
+  - `destroy()` — frees all pre-allocated buffers idempotently under `-gc none`.

@@ -90,6 +90,15 @@ fn run() ! {
 
 	val := fused.require_fresh(now, 200 * time.millisecond)!
 	assert val > 24.9 && val < 25.3
+
+	mut sm := series.new_sliding_median(series.SlidingMedianConfig{
+		window_size: 3
+	})!
+	defer { sm.destroy() }
+	for r in readings {
+		sm.push(r)!
+	}
+	assert sm.median()! == 25.0
 	println('ok')
 }
 

@@ -1,5 +1,6 @@
 module main
 
+import math
 import time
 import base.clock
 import base.errors
@@ -21,6 +22,7 @@ fn run_series_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut float_out := 0.0
 	mut float_sec := 0.0
 	mut bool_out := false
+	mut bool_sec := false
 	mut text_out := ''
 
 	ts := clock.new_timestamp(1700000000, 0, 0, .utc_z, 0, .manual)!
@@ -496,6 +498,165 @@ fn run_series_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			text_out = 'dst=[${int(dst[0])},${int(dst[1])}]'
 		}
+		'sliding_median_invalid_config' {
+			mut all_rejected := true
+			zero_cfg := series.SlidingMedianConfig{}
+			if _ := zero_cfg.validate() {
+				all_rejected = false
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			neg_cfg := series.SlidingMedianConfig{
+				window_size: -1
+			}
+			if mut sm_neg := series.new_sliding_median(neg_cfg) {
+				sm_neg.destroy()
+				all_rejected = false
+			} else {
+				if errors.code_of(err) != series.err_invalid_config {
+					all_rejected = false
+				}
+				errors.destroy_error(err)
+			}
+			big_cfg := series.SlidingMedianConfig{
+				window_size: series.max_window_capacity + 1
+			}
+			if mut sm_big := series.new_sliding_median(big_cfg) {
+				sm_big.destroy()
+				all_rejected = false
+			} else {
+				if errors.code_of(err) != series.err_invalid_config {
+					all_rejected = false
+				}
+				errors.destroy_error(err)
+			}
+			bool_out = all_rejected
+		}
+		'sliding_median_empty_and_non_finite' {
+			mut sm := series.new_sliding_median(series.SlidingMedianConfig{
+				window_size: 3
+			})!
+			defer {
+				sm.destroy()
+			}
+			mut empty_code := 0
+			if _ := sm.median() {
+			} else {
+				empty_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			s0 := sm.push_slot(10.0)!
+			s1 := sm.push_slot(30.0)!
+			s2 := sm.push_slot(20.0)!
+			if _ := sm.push(math.nan()) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut inf_code := 0
+			if _ := sm.push(math.inf(1)) {
+			} else {
+				inf_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			int_out = sm.len()
+			int_sec = int(sm.evicted_count())
+			float_out = sm.median()!
+			handles_intact := sm.contains_slot(s0) && sm.contains_slot(s1) && sm.contains_slot(s2)
+			// Verify next valid push preserves monotonic generation continuity without skipped IDs.
+			s3 := sm.push_slot(40.0)!
+			bool_out = handles_intact && s3.generation() == s2.generation() + 1
+				&& sm.evicted_count() == 1
+			text_out = 'empty_err=${empty_code}|inf_err=${inf_code}'
+		}
+		'sliding_median_fifo_parity_duplicates' {
+			mut sm := series.new_sliding_median(series.SlidingMedianConfig{
+				window_size: 4
+			})!
+			defer {
+				sm.destroy()
+			}
+			seq := [5.0, 5.0, 1.0, 9.0, 5.0, 20.0]!
+			want := [5.0, 5.0, 5.0, 5.0, 5.0, 7.0]!
+			mut all_match := true
+			for i, x in seq {
+				sm.push(x)!
+				m := sm.median()!
+				if m != want[i] {
+					all_match = false
+				}
+				if i == 4 {
+					float_sec = m
+				}
+			}
+			int_out = sm.len()
+			int_sec = int(sm.evicted_count())
+			float_out = sm.median()!
+			bool_out = all_match
+		}
+		'sliding_median_extreme_midpoint' {
+			mut sm := series.new_sliding_median(series.SlidingMedianConfig{
+				window_size: 2
+			})!
+			defer {
+				sm.destroy()
+			}
+			sm.push(-1e308)!
+			sm.push(1e308)!
+			m_opp := sm.median()!
+			sm.push(1e308)!
+			m_eq := sm.median()!
+			sm.push(1.5e308)!
+			m_hi := sm.median()!
+			float_out = m_opp
+			float_sec = m_hi / 1e308
+			bool_out = math.is_finite(m_opp) && math.is_finite(m_eq) && m_eq == 1e308
+				&& math.is_finite(m_hi)
+		}
+		'sliding_median_generational_slot' {
+			mut sm := series.new_sliding_median(series.SlidingMedianConfig{
+				window_size: 3
+			})!
+			defer {
+				sm.destroy()
+			}
+			s0 := sm.push_slot(10.0)!
+			s1 := sm.push_slot(30.0)!
+			s2 := sm.push_slot(20.0)!
+			// Interior removal invalidates s1; next push reuses s1's physical slot with higher gen.
+			sm.remove(s1)!
+			float_sec = sm.median()!
+			s3 := sm.push_slot(40.0)!
+			mut stale_interior_rejected := false
+			if _ := sm.remove(s1) {
+			} else {
+				stale_interior_rejected = errors.code_of(err) == series.err_invalid_slot
+				errors.destroy_error(err)
+			}
+			bool_out = stale_interior_rejected && s3.slot_index() == s1.slot_index()
+				&& s3.generation() > s1.generation() && !sm.contains_slot(s1)
+				&& sm.contains_slot(s0) && sm.contains_slot(s2) && sm.contains_slot(s3)
+			// Full-window FIFO eviction invalidates oldest handle s0 and reuses its slot.
+			s4 := sm.push_slot(50.0)!
+			if _ := sm.remove(s0) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = sm.len()
+			int_sec = int(sm.evicted_count())
+			float_out = sm.median()!
+			bool_sec = !sm.contains_slot(s0) && s4.slot_index() == s0.slot_index()
+				&& s4.generation() > s0.generation() && sm.contains_slot(s4)
+				&& sm.value_of(s4)! == 50.0
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -510,6 +671,7 @@ fn run_series_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['float_output'] = json2.Any(float_out)
 	obs_map['float_secondary'] = json2.Any(float_sec)
 	obs_map['bool_output'] = json2.Any(bool_out)
+	obs_map['bool_secondary'] = json2.Any(bool_sec)
 	obs_map['text_output'] = json2.Any(text_out)
 	obs_json := json2.Any(obs_map).json_str()
 	defer {
@@ -544,6 +706,11 @@ fn test_observations_series_contract() ! {
 		'estimate-mean-sample-std-dev-standard-error-and-oldest-time',
 		'estimate-mean-insufficient-samples-rejected',
 		'collect-fresh-values-into-error-atomic-on-small-dst',
+		'sliding-median-invalid-config-rejected',
+		'sliding-median-empty-and-non-finite-rejected-atomically',
+		'sliding-median-bounded-fifo-odd-even-and-duplicates',
+		'sliding-median-even-extreme-midpoint-overflow-safe',
+		'sliding-median-generational-slot-eviction-and-stale-handle-rejected',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'observations-series'
