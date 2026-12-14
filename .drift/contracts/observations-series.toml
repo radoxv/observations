@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "observations-series"
-intent = "Verify bounded Window[T] error-atomic overflow/order/domain/unit enforcement, freshness pruning, SeriesSummary conservation law, Welford estimate_mean_f64 statistical reduction, and error-atomic collect_fresh_values_into in observations.series."
+intent = "Verify bounded Window[T] error-atomic overflow/order/domain/unit enforcement, freshness pruning, SeriesSummary conservation law, Welford estimate_mean_f64 statistical reduction, error-atomic collect_fresh_values_into, and bounded O(log W) two-heap SlidingMedian with overflow-safe midpoint and generational slot handles in observations.series."
 
 [use]
 profile = "observations-api@1"
@@ -12,7 +12,10 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["series/series.v", "series/series_test.v", "series/series_laws_test.v"]
+code = [
+  "series/series.v", "series/sliding_median.v", "series/series_test.v", "series/series_laws_test.v",
+  "series/sliding_median_test.v", "series/sliding_median_laws_test.v",
+]
 
 [cases.window-reject-overflow-is-error-atomic]
 at = ["unit"]
@@ -113,6 +116,64 @@ then.ok = false
 then.error_code = "200409"
 then.category = "invalid_input"
 then.text_output = "dst=[-99,-88]"
+
+[cases.sliding-median-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "sliding_median_invalid_config"
+then.ok = false
+then.error_code = "200401"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.sliding-median-empty-and-non-finite-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "sliding_median_empty_and_non_finite"
+then.ok = false
+then.error_code = "200415"
+then.category = "invalid_input"
+then.int_output = 3
+then.int_secondary = 0
+then.float_output = { eq = 20.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.text_output = "empty_err=200407|inf_err=200415"
+
+[cases.sliding-median-bounded-fifo-odd-even-and-duplicates]
+at = ["unit"]
+writes = []
+when.operation = "sliding_median_fifo_parity_duplicates"
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 2
+then.float_output = { eq = 7.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 5.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+
+[cases.sliding-median-even-extreme-midpoint-overflow-safe]
+at = ["unit"]
+writes = []
+when.operation = "sliding_median_extreme_midpoint"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 0.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 1.25, tol = { abs = 1e-12 } }
+then.bool_output = true
+
+[cases.sliding-median-generational-slot-eviction-and-stale-handle-rejected]
+at = ["unit"]
+writes = []
+when.operation = "sliding_median_generational_slot"
+then.ok = false
+then.error_code = "200416"
+then.category = "invalid_input"
+then.int_output = 3
+then.int_secondary = 1
+then.float_output = { eq = 40.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 15.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:94c460780857"

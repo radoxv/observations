@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.2.0
+
+- Add bounded `O(log W)` running median `series.SlidingMedian`, `series.SlidingMedianConfig`, and generational handle `series.MedianSlot` backed by two indexed binary heaps (lower max-heap + upper min-heap) and a fixed-capacity slot table with O(1) FIFO eviction tracking, overflow-safe even midpoint (`[-1e308, +1e308]`), zero post-init hot-path allocations, and idempotent `-gc none` `destroy()`.
+- Add `series.err_nan_or_inf` (`200415`) and `series.err_invalid_slot` (`200416`) within the `observations.series` error registry (`200400..200499`).
+- Add unit, boundary, differential-oracle (`O(W log W)` reference sort + full structural heap/slot/FIFO invariant verification), and DRIFT contract cases (`observations-series`) for `SlidingMedian`.
+- Update CI dependency pins (`radoxv/base@v0.2.4`, `radoxv/memory@v0.2.0`, `radoxv/kernels@v0.3.0`) and enable `attach_drift_evidence: true` in `.github/workflows/release.yml`.
+
 ## 0.1.0
 
 - Initial release of `radoxv/observations` (Phase 07 V6 ecosystem library).

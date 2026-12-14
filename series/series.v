@@ -31,6 +31,8 @@ pub const err_invalid_model = 200411
 pub const err_invalid_source = 200412
 pub const err_future_observation = 200413
 pub const err_overflow = 200414
+pub const err_nan_or_inf = 200415
+pub const err_invalid_slot = 200416
 
 // OverflowPolicy controls Window[T].push behaviour when len == cap. Zero value .unset fails closed.
 pub enum OverflowPolicy {

@@ -10,7 +10,7 @@ shared profile [`.drift/profiles/observations-api@1.toml`](../.drift/profiles/ob
 | `observations-quality` | `observations.quality` | `quality/quality.v`, `quality/quality_test.v`, `quality/quality_laws_test.v` |
 | `observations-provenance` | `observations.provenance` | `provenance/provenance.v`, `provenance/provenance_test.v`, `provenance/provenance_laws_test.v` |
 | `observations-uncertainty` | `observations.uncertainty` | `uncertainty/uncertainty.v`, `uncertainty/uncertainty_test.v`, `uncertainty/uncertainty_laws_test.v` |
-| `observations-series` | `observations.series` | `series/series.v`, `series/series_test.v`, `series/series_laws_test.v` |
+| `observations-series` | `observations.series` | `series/series.v`, `series/sliding_median.v`, `series/series_test.v`, `series/series_laws_test.v`, `series/sliding_median_test.v`, `series/sliding_median_laws_test.v` |
 
 ## Assurance Rules
 
