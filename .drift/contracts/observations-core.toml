@@ -161,7 +161,7 @@ then.category = "invalid_input"
 then.text_output = "stale=200006|unit=200011|iv=200014|abs=200004"
 
 [approval]
-behavior_ref = "dr2b:513014f41ab9"
+behavior_ref = "dr2b:c7adb45e7cc2"
 assurance_ref = "dr2a:9daf382c3ceb"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T12:23:24Z
+at = 2026-12-16T15:06:02Z

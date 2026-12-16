@@ -168,7 +168,7 @@ then.category = "invalid_input"
 then.text_output = "gap=200309|empty=200305"
 
 [approval]
-behavior_ref = "dr2b:dc8d213b89c6"
+behavior_ref = "dr2b:d9698c09df5d"
 assurance_ref = "dr2a:371e63af5a41"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T12:23:24Z
+at = 2026-12-16T15:06:02Z

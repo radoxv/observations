@@ -231,7 +231,7 @@ then.bool_output = true
 then.text_output = "prune_reg=200405|dom_err=200404"
 
 [approval]
-behavior_ref = "dr2b:99fb16978fa7"
+behavior_ref = "dr2b:d86fdc1a734a"
 assurance_ref = "dr2a:3ffef3dbecaf"
 by = "Lukasz Radkiewicz"
-at = 2026-12-14T23:19:55Z
+at = 2026-12-16T15:06:02Z
