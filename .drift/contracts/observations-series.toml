@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "observations-series"
-intent = "Verify bounded Window[T] error-atomic overflow/order/domain/unit enforcement, freshness pruning, SeriesSummary conservation law, Welford estimate_mean_f64 statistical reduction, error-atomic collect_fresh_values_into, and bounded O(log W) two-heap SlidingMedian with overflow-safe midpoint and generational slot handles in observations.series."
+intent = "Verify bounded Window[T] error-atomic overflow/order/domain/unit enforcement, freshness pruning, SeriesSummary conservation law, Welford estimate_mean_f64 statistical reduction, error-atomic collect_fresh_values_into, bounded O(log W) two-heap SlidingMedian, and O(1) amortized monotonic-deque SlidingExtrema and TimedSlidingExtrema in observations.series."
 
 [use]
 profile = "observations-api@1"
@@ -13,8 +13,9 @@ indirect = "none"
 
 [bind]
 code = [
-  "series/series.v", "series/sliding_median.v", "series/series_test.v", "series/series_laws_test.v",
-  "series/sliding_median_test.v", "series/sliding_median_laws_test.v",
+  "series/series.v", "series/sliding_median.v", "series/sliding_extrema.v", "series/series_test.v",
+  "series/series_laws_test.v", "series/sliding_median_test.v", "series/sliding_median_laws_test.v",
+  "series/sliding_extrema_test.v", "series/sliding_extrema_laws_test.v",
 ]
 
 [cases.window-reject-overflow-is-error-atomic]
@@ -174,6 +175,60 @@ then.float_output = { eq = 40.0, tol = { abs = 1e-12 } }
 then.float_secondary = { eq = 15.0, tol = { abs = 1e-12 } }
 then.bool_output = true
 then.bool_secondary = true
+
+[cases.sliding-extrema-invalid-config-and-non-finite-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "sliding_extrema_invalid_and_non_finite"
+then.ok = false
+then.error_code = "200415"
+then.category = "invalid_input"
+then.int_output = 3
+then.int_secondary = 0
+then.float_output = { eq = 10.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 30.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.text_output = "cfg_err=200401|empty_err=200407|inf_err=200415"
+
+[cases.sliding-extrema-bounded-fifo-signed-zero-and-span-overflow]
+at = ["unit"]
+writes = []
+when.operation = "sliding_extrema_fifo_signed_zero_span"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 2
+then.float_output = { eq = 5.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 20.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "span_err=200414"
+
+[cases.timed-sliding-extrema-horizon-simultaneous-expiry-and-reject]
+at = ["unit"]
+writes = []
+when.operation = "timed_sliding_extrema_horizon"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.float_output = { eq = 30.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 50.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.text_output = "full_err=200403|evicted=0"
+
+[cases.timed-sliding-extrema-regressive-time-and-domain-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "timed_sliding_extrema_regressive_and_domain"
+then.ok = false
+then.error_code = "200405"
+then.category = "invalid_input"
+then.int_output = 2
+then.float_output = { eq = 10.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 25.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.text_output = "prune_reg=200405|dom_err=200404"
 
 [approval]
 behavior_ref = "dr2b:99fb16978fa7"

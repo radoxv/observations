@@ -14,7 +14,7 @@ Root module `observations` re-maps lower-layer provenance/uncertainty/units
 errors into its own disjoint code block (`200000..200099`), destroying any
 consumed lower-layer error exactly once before returning:
 
-- `pub const version = '0.2.0'`
+- `pub const version = '0.3.0'`
 
 | Constant | Code | `base.errors.Code` | Raised by |
 | --- | --- | --- | --- |
@@ -92,3 +92,8 @@ Single-owner heap type: call `destroy()` under `-gc none`.
 - `fuse_scalar_estimates(a Estimate[f64], b Estimate[f64], fused_source provenance.Source, fused_model provenance.ModelRef, now provenance.SampleTime, policy ReadPolicy) !Estimate[f64]`
   - Enforces `policy`, freshness at `now` in the same clock domain for both `a` and `b`, dimensional compatibility (converting `b` into `a.unit()`), strictly positive scalar `std_dev` on both (`err_invalid_uncertainty` for `.interval`, multi-dim covariance, or zero variance), inverse-variance fusion via `uncertainty.fuse_scalar_gaussian`, and semilattice quality join via `quality.combine`.
   - **Freshness monotonicity:** sets the fused estimate's `SampleTime` to `min(a.sample_time(), b.sample_time())` (oldest contributing input), so fusion never makes near-expired inputs appear freshly sampled.
+- `fuse_scalar_estimates_batch(estimates []Estimate[f64], fused_source provenance.Source, fused_model provenance.ModelRef, now provenance.SampleTime, policy ReadPolicy) !Estimate[f64]`
+  - Validates `policy`, `fused_source`, `fused_model`, `now`, non-empty `estimates`, freshness/usability of every input at `now`, dimensional compatibility (converting every input value and scalar `std_dev` into `estimates[0].unit()` before weighting with zero per-item heap allocation), strictly positive scalar `std_dev` (or 1x1 covariance), associative semilattice `quality.combine`, and oldest-timestamp freshness monotonicity.
+  - Delegates numeric accumulation to `uncertainty`'s 106-bit exponent-scaled canonical dyadic tree (unrolled in 64-element blocks) so fused value and uncertainty are resistant to catastrophic cancellation and extreme dynamic ranges.
+- **`ScalarEstimateFusionPart`**, `reduce_scalar_estimates_partition(estimates []Estimate[f64], start_index int, target_unit units.Unit, now provenance.SampleTime, policy ReadPolicy) !ScalarEstimateFusionPart`, and `finalize_scalar_estimate_partitions(parts []ScalarEstimateFusionPart, fused_source provenance.Source, fused_model provenance.ModelRef) !Estimate[f64]`
+  - Explicit partitionable map-reduce API binding `(target_unit, now, policy)` into each partition and verifying exact agreement at finalization, unconditionally producing bit-for-bit identical fused value, uncertainty, quality, and oldest `SampleTime` to `fuse_scalar_estimates_batch` across arbitrary worker counts and unaligned chunk splits; fails closed on uninitialized, unit-mismatched, policy-mismatched (`err_invalid_policy`), `now`-mismatched (`err_invalid_estimate`), clock-domain-mismatched, or non-contiguous partitions. Single-owner heap type; call `destroy()` idempotently under `-gc none`.

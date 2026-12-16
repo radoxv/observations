@@ -8,7 +8,7 @@ import base.errors
 import observations.quality
 
 // Library version aligned with v.mod.
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 
 // Local stable error codes for root module observations (200000..200099).
 pub const err_uninitialized = 200001

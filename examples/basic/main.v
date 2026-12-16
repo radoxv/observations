@@ -95,10 +95,39 @@ fn run() ! {
 		window_size: 3
 	})!
 	defer { sm.destroy() }
+	mut se := series.new_sliding_extrema(series.SlidingExtremaConfig{
+		window_size: 3
+	})!
+	defer { se.destroy() }
 	for r in readings {
 		sm.push(r)!
+		se.push(r)!
 	}
 	assert sm.median()! == 25.0
+	ext := se.extrema()!
+	assert ext.min == 24.8 && ext.max == 25.2
+
+	// Deterministic block-compensated batch scalar fusion
+	mut est_batch := [est_a, est_b]
+	defer { unsafe { est_batch.free() } }
+	mut fused_batch := observations.fuse_scalar_estimates_batch(est_batch, fused_src,
+		fused_mdl, now, read_pol)!
+	defer { fused_batch.destroy() }
+	batch_val := fused_batch.require_fresh(now, 200 * time.millisecond)!
+	assert batch_val > 24.9 && batch_val < 25.3
+
+	// Persistent O(d^2) rank-1 Cholesky update & downdate
+	mut cov := uncertainty.new_isotropic_covariance(2, 4.0)!
+	defer { cov.destroy() }
+	mut chol := uncertainty.cholesky_from_covariance(cov)!
+	defer { chol.destroy() }
+	rv := [1.0, 0.5]
+	defer { unsafe { rv.free() } }
+	mut chol_up := uncertainty.cholesky_rank1_update(chol, 1.0, rv)!
+	defer { chol_up.destroy() }
+	mut chol_rt := uncertainty.cholesky_rank1_downdate(chol_up, 1.0, rv)!
+	defer { chol_rt.destroy() }
+	assert chol_rt.dim() == 2
 	println('ok')
 }
 

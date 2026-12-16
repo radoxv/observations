@@ -16,6 +16,28 @@ fn when_f64_unc(ctx &drift_v.DriftContext, case_id string, key string) !f64 {
 	}
 }
 
+fn check_unc_split_bit_exact(means []f64, stds []f64, p_cnt int, ref_m f64, ref_s f64) !bool {
+	n := means.len
+	mut parts := []uncertainty.ScalarFusionPart{cap: p_cnt}
+	defer {
+		for k := 0; k < parts.len; k++ {
+			parts[k].destroy()
+		}
+		unsafe { parts.free() }
+	}
+	for w := 0; w < p_cnt; w++ {
+		lo := (w * n) / p_cnt
+		hi := ((w + 1) * n) / p_cnt
+		if lo < hi {
+			parts << uncertainty.reduce_scalar_gaussian_partition(means[lo..hi], stds[lo..hi],
+				lo)!
+		}
+	}
+	pm, ps := uncertainty.finalize_scalar_gaussian_partitions(parts)!
+	return math.f64_bits(pm) == math.f64_bits(ref_m)
+		&& math.f64_bits(ps) == math.f64_bits(ref_s)
+}
+
 fn run_uncertainty_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	mut ok := true
@@ -204,6 +226,238 @@ fn run_uncertainty_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			v1 := fc.at(1, 1)!
 			text_out = 'm1=${m1:.6f}|v1=${v1:.6f}'
 		}
+		'chol_rank1_update_downdate_analytic' {
+			cfg := uncertainty.CovarianceConfig{
+				sym_tol: 1e-12
+				psd_tol: 1e-12
+			}
+			mut mat := [4.0, 2.0, 2.0, 5.0]
+			mut v := [1.0, 1.0]
+			mut r := [1.5, -2.25]
+			defer {
+				unsafe {
+					mat.free()
+					v.free()
+					r.free()
+				}
+			}
+			mut cov := uncertainty.new_covariance(2, mat, cfg)!
+			defer {
+				cov.destroy()
+			}
+			mut f0 := uncertainty.cholesky_from_covariance(cov)!
+			defer {
+				f0.destroy()
+			}
+			mut f_up := uncertainty.cholesky_rank1_update(f0, 1.0, v)!
+			defer {
+				f_up.destroy()
+			}
+			mut f_dn := uncertainty.cholesky_rank1_downdate(f0, 1.0, v)!
+			defer {
+				f_dn.destroy()
+			}
+			mut c_up := f_up.to_covariance(cfg)!
+			defer {
+				c_up.destroy()
+			}
+			mut c_dn := f_dn.to_covariance(cfg)!
+			defer {
+				c_dn.destroy()
+			}
+			float_out = c_up.at(0, 0)!
+			float_sec = c_dn.at(1, 1)!
+			// Verify immutability of cov and f0 + round-trip + Mahalanobis parity
+			mut f_rt := uncertainty.cholesky_rank1_downdate(f_up, 1.0, v)!
+			defer {
+				f_rt.destroy()
+			}
+			bool_out = cov.at(0, 0)! == 4.0 && math.abs(f0.at(0, 0)! - 2.0) < 1e-14
+				&& math.abs(f_rt.at(1, 1)! - 2.0) < 1e-13
+			bool_sec = math.abs(f_up.mahalanobis_sq(r)! - c_up.mahalanobis_sq(r)!) < 1e-13
+		}
+		'chol_rank1_downdate_error_separation' {
+			mut cov := uncertainty.new_isotropic_covariance(2, 1.0)!
+			defer {
+				cov.destroy()
+			}
+			mut f := uncertainty.cholesky_from_covariance(cov)!
+			defer {
+				f.destroy()
+			}
+			mut e0 := [1.0, 0.0]
+			mut diag_v := [1.0, 1.0]
+			mut huge_v := [1e200, 0.0]
+			mut nan_v := [math.nan(), 0.0]
+			defer {
+				unsafe {
+					e0.free()
+					diag_v.free()
+					huge_v.free()
+					nan_v.free()
+				}
+			}
+			if mut u := uncertainty.cholesky_rank1_downdate(f, 2.0, e0) {
+				u.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut sing_c := 0
+			if mut u := uncertainty.cholesky_rank1_downdate(f, 1.0, e0) {
+				u.destroy()
+			} else {
+				sing_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut cancel_c := 0
+			if mut u := uncertainty.cholesky_rank1_downdate(f, 0.5 - 1e-15, diag_v) {
+				u.destroy()
+			} else {
+				cancel_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut ovf_c := 0
+			if mut u := uncertainty.cholesky_rank1_downdate(f, 1e308, huge_v) {
+				u.destroy()
+			} else {
+				ovf_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut nan_c := 0
+			if mut u := uncertainty.cholesky_rank1_downdate(f, 1.0, nan_v) {
+				u.destroy()
+			} else {
+				nan_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut f_ip := f.clone()
+			defer {
+				f_ip.destroy()
+			}
+			mut ip_err := 0
+			if _ := f_ip.rank1_downdate_in_place(2.0, e0) {
+			} else {
+				ip_err = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut all_entries_unchanged := ip_err == uncertainty.err_not_psd
+			for r_i := 0; r_i < 2; r_i++ {
+				for c_i := 0; c_i < 2; c_i++ {
+					if math.f64_bits(f_ip.at(r_i, c_i)!) != math.f64_bits(f.at(r_i, c_i)!) {
+						all_entries_unchanged = false
+					}
+				}
+			}
+			bool_out = all_entries_unchanged
+			text_out = 'sing=${sing_c}|cancel=${cancel_c}|ovf=${ovf_c}|nan=${nan_c}'
+		}
+		'fuse_scalar_batch_extreme_and_cancel' {
+			// Adv CE1: (0,1) + (1e308,1e200) -> 1e-92
+			mut ce1_m := [0.0, 1e308]
+			mut ce1_s := [1.0, 1e200]
+			// Adv CE2: (-1e308,1) + (+1e308,1) -> 0.0
+			mut ce2_m := [-1e308, 1e308]
+			mut ce2_s := [1.0, 1.0]
+			// Catastrophic cancellation: 256 pairs of +/-1e15 + 0.25 -> exact 0.25
+			mut cm := []f64{len: 512, cap: 512}
+			mut cs := []f64{len: 512, cap: 512}
+			defer {
+				unsafe {
+					ce1_m.free()
+					ce1_s.free()
+					ce2_m.free()
+					ce2_s.free()
+					cm.free()
+					cs.free()
+				}
+			}
+			for i := 0; i < 512; i++ {
+				cm[i] = (if (i & 1) == 0 { 1e15 } else { -1e15 }) + 0.25
+				cs[i] = 1.0 + f64((i / 2) % 7) * 0.1
+			}
+			m1, s1 := uncertainty.fuse_scalar_gaussian_batch(ce1_m, ce1_s)!
+			m2, s2 := uncertainty.fuse_scalar_gaussian_batch(ce2_m, ce2_s)!
+			mc_val, sc_val := uncertainty.fuse_scalar_gaussian_batch(cm, cs)!
+			float_out = mc_val
+			float_sec = m2
+			bool_out = math.abs(m1 - 1e-92) / 1e-92 < 1e-14 && math.abs(s1 - 1.0) < 1e-15
+			bool_secondary_val := math.abs(s2 - (1.0 / math.sqrt(2.0))) < 1e-14 && sc_val > 0.0
+				&& math.is_finite(sc_val)
+			bool_sec = bool_secondary_val
+		}
+		'fuse_scalar_batch_partition_bit_exact' {
+			n := 200
+			mut means := []f64{len: n, cap: n}
+			mut stds := []f64{len: n, cap: n}
+			defer {
+				unsafe {
+					means.free()
+					stds.free()
+				}
+			}
+			for i := 0; i < n; i++ {
+				means[i] = (if (i & 1) == 0 { 1e14 } else { -1e14 }) + 0.375
+				stds[i] = 0.5 + f64((i / 2) % 5) * 0.25
+			}
+			ref_m, ref_s := uncertainty.fuse_scalar_gaussian_batch(means, stds)!
+			mut matched := 0
+			splits := [1, 2, 4, 8]!
+			for p_cnt in splits {
+				if check_unc_split_bit_exact(means, stds, p_cnt, ref_m, ref_s)! {
+					matched++
+				}
+			}
+			float_out = ref_m
+			bool_out = matched == 4
+			text_out = 'matched=${matched}/4'
+		}
+		'fuse_scalar_batch_negative' {
+			mut one := [1.0]
+			mut z_s := [0.0]
+			mut empty := []f64{}
+			defer {
+				unsafe {
+					one.free()
+					z_s.free()
+					empty.free()
+				}
+			}
+			if _, _ := uncertainty.fuse_scalar_gaussian_batch(one, z_s) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut p0 := uncertainty.reduce_scalar_gaussian_partition(one, one, 0)!
+			defer {
+				p0.destroy()
+			}
+			mut p2 := uncertainty.reduce_scalar_gaussian_partition(one, one, 2)!
+			defer {
+				p2.destroy()
+			}
+			mut gap_parts := [p0, p2]
+			defer {
+				unsafe { gap_parts.free() }
+			}
+			mut gap_c := 0
+			if _, _ := uncertainty.finalize_scalar_gaussian_partitions(gap_parts) {
+			} else {
+				gap_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut emp_c := 0
+			if _, _ := uncertainty.fuse_scalar_gaussian_batch(empty, empty) {
+			} else {
+				emp_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			text_out = 'gap=${gap_c}|empty=${emp_c}'
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -222,6 +476,7 @@ fn run_uncertainty_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	defer {
 		unsafe {
 			obs.free()
+			obs_map.free()
 			if err_code != '' {
 				err_code.free()
 			}
@@ -250,6 +505,11 @@ fn test_observations_uncertainty_contract() ! {
 		'uncertainty-kind-mismatch-interval-vs-std-dev-rejected',
 		'scalar-gaussian-fusion-analytic-and-large-scale',
 		'covariance-gaussian-fusion-joseph-form-matches-analytic',
+		'cholesky-rank1-update-and-downdate-preserve-immutability-and-analytic-factor',
+		'cholesky-rank1-downdate-rejects-non-psd-separately-from-singular-and-overflow',
+		'scalar-gaussian-batch-extreme-dynamic-range-and-cancellation',
+		'scalar-gaussian-batch-partition-bit-exact-invariance',
+		'scalar-gaussian-batch-rejects-zero-variance-and-non-contiguous-partitions',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'observations-uncertainty'

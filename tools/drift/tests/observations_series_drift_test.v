@@ -657,6 +657,188 @@ fn run_series_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				&& s4.generation() > s0.generation() && sm.contains_slot(s4)
 				&& sm.value_of(s4)! == 50.0
 		}
+		'sliding_extrema_invalid_and_non_finite' {
+			mut cfg_code := 0
+			zero_cfg := series.SlidingExtremaConfig{}
+			if _ := zero_cfg.validate() {
+			} else {
+				cfg_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut se := series.new_sliding_extrema(series.SlidingExtremaConfig{
+				window_size: 3
+			})!
+			defer {
+				se.destroy()
+			}
+			mut empty_code := 0
+			if _ := se.min() {
+			} else {
+				empty_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			se.push(10.0)!
+			se.push(30.0)!
+			se.push(20.0)!
+			if _ := se.push(math.nan()) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut inf_code := 0
+			if _ := se.push(math.inf(1)) {
+			} else {
+				inf_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			int_out = se.len()
+			int_sec = int(se.evicted_count())
+			ext := se.extrema()!
+			float_out = ext.min
+			float_sec = ext.max
+			bool_out = se.is_full() && se.span()! == 20.0
+			text_out = 'cfg_err=${cfg_code}|empty_err=${empty_code}|inf_err=${inf_code}'
+		}
+		'sliding_extrema_fifo_signed_zero_span' {
+			mut se := series.new_sliding_extrema(series.SlidingExtremaConfig{
+				window_size: 3
+			})!
+			defer {
+				se.destroy()
+			}
+			seq := [100.0, 1.0, 5.0, 20.0, 12.0]!
+			for x in seq {
+				se.push(x)!
+			}
+			int_out = se.len()
+			int_sec = int(se.evicted_count())
+			ext := se.extrema()!
+			float_out = ext.min
+			float_sec = ext.max
+
+			// Signed-zero IEEE-754 total order (-0.0 < +0.0) regardless of arrival order
+			neg_zero := math.copysign(0.0, -1.0)
+			mut sz := series.new_sliding_extrema(series.SlidingExtremaConfig{
+				window_size: 2
+			})!
+			defer {
+				sz.destroy()
+			}
+			sz.push(neg_zero)!
+			sz.push(0.0)!
+			order_a := math.signbit(sz.min()!) && !math.signbit(sz.max()!)
+			sz.clear()
+			sz.push(0.0)!
+			sz.push(neg_zero)!
+			order_b := math.signbit(sz.min()!) && !math.signbit(sz.max()!)
+			bool_out = order_a && order_b
+
+			// Span overflow on [-max_f64, +max_f64]
+			mut ovf := series.new_sliding_extrema(series.SlidingExtremaConfig{
+				window_size: 2
+			})!
+			defer {
+				ovf.destroy()
+			}
+			ovf.push(-math.max_f64)!
+			ovf.push(math.max_f64)!
+			mut span_code := 0
+			if _ := ovf.span() {
+			} else {
+				span_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			bool_sec = ovf.min()! == -math.max_f64 && ovf.max()! == math.max_f64
+			text_out = 'span_err=${span_code}'
+		}
+		'timed_sliding_extrema_horizon' {
+			mc.advance(20 * time.millisecond)!
+			t20 := provenance.from_instant(mc.monotonic_now()!)!
+			mc.advance(10 * time.millisecond)!
+			t30 := provenance.from_instant(mc.monotonic_now()!)!
+			mc.advance(20 * time.millisecond)!
+			t50 := provenance.from_instant(mc.monotonic_now()!)!
+			mc.advance(60 * time.millisecond)!
+			t110 := provenance.from_instant(mc.monotonic_now()!)!
+
+			mut te := series.new_timed_sliding_extrema(series.TimedSlidingExtremaConfig{
+				capacity: 3
+				max_age:  100 * time.millisecond
+				overflow: .reject
+			})!
+			defer {
+				te.destroy()
+			}
+			te.push(100.0, t0)!
+			te.push(5.0, t0)!
+			te.push(50.0, t20)!
+			mut full_code := 0
+			if _ := te.push(1.0, t50) {
+			} else {
+				full_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			// Prune at intermediate t30 (t20 < t30 < t50) proves rejected push did not advance horizon.
+			horizon_untouched := te.prune(t30)! == 0
+			atomic_after_reject := horizon_untouched && te.len() == 3 && te.min()! == 5.0
+				&& te.max()! == 100.0
+			te.push(30.0, t110)!
+			int_out = te.len()
+			int_sec = int(te.expired_count())
+			ext := te.extrema()!
+			float_out = ext.min
+			float_sec = ext.max
+			bool_out = atomic_after_reject
+			text_out = 'full_err=${full_code}|evicted=${te.evicted_count()}'
+		}
+		'timed_sliding_extrema_regressive_and_domain' {
+			mut mc2 := clock.new_manual_clock(ts, 1_000_000_000)!
+			defer {
+				mc2.destroy()
+			}
+			t_other := provenance.from_instant(mc2.monotonic_now()!)!
+			mc.advance(25 * time.millisecond)!
+			t25 := provenance.from_instant(mc.monotonic_now()!)!
+
+			mut te := series.new_timed_sliding_extrema(series.TimedSlidingExtremaConfig{
+				capacity: 4
+				max_age:  100 * time.millisecond
+				overflow: .overwrite_oldest
+			})!
+			defer {
+				te.destroy()
+			}
+			te.push(10.0, t0)!
+			te.push(25.0, t25)!
+
+			if _ := te.push(1.0, t0) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut prune_reg := 0
+			if _ := te.prune(t0) {
+			} else {
+				prune_reg = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut dom_code := 0
+			if _ := te.push(1.0, t_other) {
+			} else {
+				dom_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			int_out = te.len()
+			ext := te.extrema()!
+			float_out = ext.min
+			float_sec = ext.max
+			bool_out = te.evicted_count() == 0 && te.expired_count() == 0
+			text_out = 'prune_reg=${prune_reg}|dom_err=${dom_code}'
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -711,6 +893,10 @@ fn test_observations_series_contract() ! {
 		'sliding-median-bounded-fifo-odd-even-and-duplicates',
 		'sliding-median-even-extreme-midpoint-overflow-safe',
 		'sliding-median-generational-slot-eviction-and-stale-handle-rejected',
+		'sliding-extrema-invalid-config-and-non-finite-rejected-atomically',
+		'sliding-extrema-bounded-fifo-signed-zero-and-span-overflow',
+		'timed-sliding-extrema-horizon-simultaneous-expiry-and-reject',
+		'timed-sliding-extrema-regressive-time-and-domain-mismatch-rejected',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'observations-series'

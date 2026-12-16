@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "observations-uncertainty"
-intent = "Verify closed Interval algebra and negative-scale bound flipping, Covariance symmetry and pivoted-Cholesky PSD validation, Mahalanobis quadratic form and singular rejection, linear Jacobian propagation, explicit UncertaintyKind separation, overflow-safe scalar Gaussian fusion, and Joseph-form multivariate Gaussian fusion in observations.uncertainty."
+intent = "Verify closed Interval algebra and negative-scale bound flipping, Covariance symmetry and pivoted-Cholesky PSD validation, Mahalanobis quadratic form and singular rejection, linear Jacobian propagation, explicit UncertaintyKind separation, persistent O(d^2) CholeskyFactor rank-1 update/downdate with chol_cancel_eps enforcement, overflow-safe scalar and canonical dyadic batch Gaussian fusion, and Joseph-form multivariate Gaussian fusion in observations.uncertainty."
 
 [use]
 profile = "observations-api@1"
@@ -13,8 +13,10 @@ indirect = "none"
 
 [bind]
 code = [
-  "uncertainty/uncertainty.v", "uncertainty/uncertainty_test.v",
-  "uncertainty/uncertainty_laws_test.v",
+  "uncertainty/uncertainty.v", "uncertainty/cholesky_update.v", "uncertainty/scalar_fusion.v",
+  "uncertainty/uncertainty_test.v", "uncertainty/uncertainty_laws_test.v",
+  "uncertainty/cholesky_update_test.v", "uncertainty/cholesky_update_laws_test.v",
+  "uncertainty/scalar_fusion_test.v", "uncertainty/scalar_fusion_laws_test.v",
 ]
 
 [cases.interval-bounds-midpoint-and-negative-scale-flip]
@@ -113,6 +115,57 @@ then.error_code = ""
 then.float_output = { eq = 1.2, tol = { abs = 1e-12 } }
 then.float_secondary = { eq = 0.8, tol = { abs = 1e-12 } }
 then.text_output = "m1=2.000000|v1=0.500000"
+
+[cases.cholesky-rank1-update-and-downdate-preserve-immutability-and-analytic-factor]
+at = ["unit"]
+writes = []
+when.operation = "chol_rank1_update_downdate_analytic"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 5.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 4.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.cholesky-rank1-downdate-rejects-non-psd-separately-from-singular-and-overflow]
+at = ["unit"]
+writes = []
+when.operation = "chol_rank1_downdate_error_separation"
+then.ok = false
+then.error_code = "200307"
+then.category = "invalid_input"
+then.bool_output = true
+then.text_output = "sing=200308|cancel=200308|ovf=200312|nan=200302"
+
+[cases.scalar-gaussian-batch-extreme-dynamic-range-and-cancellation]
+at = ["unit"]
+writes = []
+when.operation = "fuse_scalar_batch_extreme_and_cancel"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 0.25, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 0.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.scalar-gaussian-batch-partition-bit-exact-invariance]
+at = ["unit"]
+writes = []
+when.operation = "fuse_scalar_batch_partition_bit_exact"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 0.375, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.text_output = "matched=4/4"
+
+[cases.scalar-gaussian-batch-rejects-zero-variance-and-non-contiguous-partitions]
+at = ["unit"]
+writes = []
+when.operation = "fuse_scalar_batch_negative"
+then.ok = false
+then.error_code = "200314"
+then.category = "invalid_input"
+then.text_output = "gap=200309|empty=200305"
 
 [approval]
 behavior_ref = "dr2b:dc8d213b89c6"

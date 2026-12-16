@@ -91,3 +91,23 @@ error-atomic `collect_fresh_values_into`, and bounded `O(log W)` running median
   - `remove(slot MedianSlot) !` — `O(log W)` removes any active interior or boundary entry by generational handle, maintaining `slot <-> heap_pos` back-pointers and `|lo| - |hi| in {0, 1}`. Error-atomic on invalid/stale handles (`err_invalid_slot`).
   - `clear()` — `O(len)` resets active entries, invalidates all previously issued `MedianSlot` handles (monotonic generation counter is preserved), retains backing capacity, and preserves lifetime `evicted_count()`.
   - `destroy()` — frees all pre-allocated buffers idempotently under `-gc none`.
+
+## `SlidingExtrema` & `TimedSlidingExtrema` (Bounded `O(1)` Amortized Monotonic Deques)
+
+- **`Extrema`** (pure value struct, 0 heap allocs): `{ min f64, max f64 }`.
+- **`SlidingExtremaConfig`**: `window_size int` (`1..max_window_capacity`); zero value fails closed via `validate() !` (`err_invalid_config`).
+- **`SlidingExtrema`** (non-copyable single-owner bounded container, zero post-init heap allocations):
+  - `new_sliding_extrema(cfg SlidingExtremaConfig) !SlidingExtrema` — pre-allocates the fixed-capacity FIFO ring and dual monotonic ring deques (`min_dq`, `max_dq`).
+  - `is_valid() bool`, `len() int`, `cap() int`, `is_empty() bool`, `is_full() bool`, `evicted_count() u64`
+  - `push(val f64) !` — `O(1)` amortized insert with automatic oldest-entry FIFO eviction when full. Error-atomic: rejects uninitialized state (`err_uninitialized`), `NaN`/`±Inf` (`err_nan_or_inf`), or sequence counter overflow (`err_overflow`) without mutation.
+  - `pop_oldest() ?f64` — `O(1)` removes and returns the oldest active sample, or `none` if empty/uninitialized.
+  - `min() !f64`, `max() !f64`, `extrema() !Extrema`, `span() !f64` — `O(1)` worst-case queries using IEEE-754 total order (`-0.0 < +0.0`) so `min`/`max` are invariant to arrival order of equal-magnitude signed zeros. `span()` fails closed with `err_overflow` when `max - min` overflows finite `f64`.
+  - `clear()` — `O(1)` resets active entries, retains backing capacity, and preserves `evicted_count()`.
+  - `destroy()` — frees all pre-allocated buffers idempotently under `-gc none`.
+- **`TimedSlidingExtremaConfig`**: `capacity int` (`1..max_window_capacity`), `max_age time.Duration` (`>= 0`), `overflow OverflowPolicy` (`.reject` or `.overwrite_oldest`; `.unset` fails closed via `validate() !`).
+- **`TimedSlidingExtrema`** (monotonic time-horizon `[now - max_age, now]` tracker, zero post-init heap allocations):
+  - `new_timed_sliding_extrema(cfg TimedSlidingExtremaConfig) !TimedSlidingExtrema`
+  - `is_valid() bool`, `len() int`, `cap() int`, `is_empty() bool`, `is_full() bool`, `evicted_count() u64`, `expired_count() u64`
+  - `push(val f64, at provenance.SampleTime) !` — two-phase error-atomic validation: enforces single locked clock domain (`err_clock_domain_mismatch`), non-decreasing sample timestamps and prune horizon (`err_non_monotonic_time`), finite values (`err_nan_or_inf`), representable age (`err_overflow`), expires samples with `age > max_age` (including simultaneous expirations), and enforces `OverflowPolicy` (`err_window_full` under `.reject` without expiring or mutating on rejection).
+  - `prune(now provenance.SampleTime) !int` — advances the monotonic time horizon to `now` (locking the clock domain and recording `now` even on a fresh/empty tracker; call `clear()` to reset), expiring all entries with `age > max_age` in amortized `O(1)` per expired entry; fails closed without mutation on clock-domain mismatch (`err_clock_domain_mismatch`), regressive `now` preceding the monotonic horizon (`err_non_monotonic_time`, which supersedes future-sample checks because `last_nw >= last_ts`), or age overflow (`err_overflow`).
+  - `pop_oldest() ?f64`, `min() !f64`, `max() !f64`, `extrema() !Extrema`, `span() !f64`, `clear()` (resets clock-domain lock and horizon while preserving counters), `destroy()` (idempotent under `-gc none`).

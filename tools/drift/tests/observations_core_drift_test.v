@@ -32,6 +32,37 @@ fn when_i64_core(ctx &drift_v.DriftContext, case_id string, key string) !i64 {
 	}
 }
 
+fn check_core_split_bit_exact(batch []observations.Estimate[f64], p_cnt int, target_u units.Unit, src provenance.Source, mdl provenance.ModelRef, now provenance.SampleTime, pol observations.ReadPolicy, ref_v f64, ref_s f64, ref_q quality.Quality, ref_oldest provenance.SampleTime) !bool {
+	n := batch.len
+	mut parts := []observations.ScalarEstimateFusionPart{cap: p_cnt}
+	defer {
+		for k := 0; k < parts.len; k++ {
+			parts[k].destroy()
+		}
+		unsafe { parts.free() }
+	}
+	for w := 0; w < p_cnt; w++ {
+		lo := (w * n) / p_cnt
+		hi := ((w + 1) * n) / p_cnt
+		if lo < hi {
+			parts << observations.reduce_scalar_estimates_partition(batch[lo..hi], lo,
+				target_u, now, pol)!
+		}
+	}
+	mut got := observations.finalize_scalar_estimate_partitions(parts, src, mdl)!
+	defer {
+		got.destroy()
+	}
+	mut gu := got.uncertainty_copy()!
+	gs := gu.std_dev()!
+	gu.destroy()
+	q := got.quality()
+	oldest_eq := got.sample_time().compare_in_domain(ref_oldest)! == 0
+	return math.f64_bits(got.value() or { 0.0 }) == math.f64_bits(ref_v)
+		&& math.f64_bits(gs) == math.f64_bits(ref_s) && q.status() == ref_q.status()
+		&& q.reason() == ref_q.reason() && q.flags() == ref_q.flags() && oldest_eq
+}
+
 fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	mut ok := true
@@ -324,6 +355,259 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			oldest_ok := fused.sample_time().compare_in_domain(t0)! == 0
 			text_out = 'status=${fused.quality().status()}|oldest_ts=${oldest_ok}'
 		}
+		'est_fuse_batch_units_quality_oldest' {
+			mut mdl := provenance.new_model('fuse_batch', '1.0', .weighted_fusion)!
+			defer {
+				mdl.destroy()
+			}
+			mc.advance(15 * time.millisecond)!
+			t15 := provenance.from_instant(mc.monotonic_now()!)!
+			mc.advance(25 * time.millisecond)!
+			t40 := provenance.from_instant(mc.monotonic_now()!)!
+			mc.advance(10 * time.millisecond)!
+			t_now := provenance.from_instant(mc.monotonic_now()!)!
+			mut u_km := uncertainty.from_std_dev(0.01)!
+			defer {
+				u_km.destroy()
+			}
+			mut u_m := uncertainty.from_std_dev(10.0)!
+			defer {
+				u_m.destroy()
+			}
+			mut cov1 := uncertainty.new_isotropic_covariance(1, 100.0)!
+			defer {
+				cov1.destroy()
+			}
+			mut u_cov1 := uncertainty.from_covariance(cov1)!
+			defer {
+				u_cov1.destroy()
+			}
+			e0 := observations.new_estimate[f64](1.0, src, mdl, t15, units.unit_kilometer(),
+				quality.valid(), u_km)!
+			e1 := observations.new_estimate[f64](1030.0, src, mdl, t0, units.unit_meter(),
+				quality.uncertain(.uncalibrated)!, u_m)!
+			e2 := observations.new_estimate[f64](970.0, src, mdl, t40, units.unit_meter(),
+				quality.valid(), u_cov1)!
+			mut batch := [e0, e1, e2]
+			defer {
+				for k := 0; k < batch.len; k++ {
+					batch[k].destroy()
+				}
+				unsafe { batch.free() }
+			}
+			pol := observations.ReadPolicy{
+				max_age:   100 * time.millisecond
+				usability: .allow_uncertain
+			}
+			mut fused := observations.fuse_scalar_estimates_batch(batch, src, mdl, t_now,
+				pol)!
+			defer {
+				fused.destroy()
+			}
+			float_out = fused.value() or { 0.0 }
+			mut fu := fused.uncertainty_copy()!
+			float_sec = fu.std_dev()!
+			fu.destroy()
+			bool_out = fused.unit().scale() == units.unit_kilometer().scale()
+			oldest_ok := fused.sample_time().compare_in_domain(t0)! == 0
+			text_out = 'status=${fused.quality().status()}|oldest_ts=${oldest_ok}'
+		}
+		'est_fuse_batch_partition_bit_exact' {
+			mut mdl := provenance.new_model('fuse_part', '1.0', .weighted_fusion)!
+			defer {
+				mdl.destroy()
+			}
+			mc.advance(10 * time.millisecond)!
+			t10 := provenance.from_instant(mc.monotonic_now()!)!
+			mc.advance(10 * time.millisecond)!
+			t20 := provenance.from_instant(mc.monotonic_now()!)!
+			pol := observations.ReadPolicy{
+				max_age:   100 * time.millisecond
+				usability: .allow_uncertain
+			}
+			q_unc_a := quality.uncertain(.uncalibrated)!.with_flags(quality.flag_interpolated)!
+			q_unc_b := quality.uncertain(.saturated)!.with_flags(quality.flag_clamped)!
+			n := 150
+			mut t_batch := []observations.Estimate[f64]{cap: n}
+			mut c_batch := []observations.Estimate[f64]{cap: n}
+			defer {
+				for k := 0; k < t_batch.len; k++ {
+					t_batch[k].destroy()
+				}
+				for k := 0; k < c_batch.len; k++ {
+					c_batch[k].destroy()
+				}
+				unsafe {
+					t_batch.free()
+					c_batch.free()
+				}
+			}
+			for i := 0; i < n; i++ {
+				mut u := uncertainty.from_std_dev(0.25 + f64((i / 2) % 5) * 0.1)!
+				// Vary timestamps and qualities across partition boundaries (oldest t0 at index 91).
+				ts_i := if i == 91 {
+					t0
+				} else if (i % 2) == 0 {
+					t10
+				} else {
+					t20
+				}
+				q_i := if i == 23 {
+					q_unc_a
+				} else if i == 117 {
+					q_unc_b
+				} else {
+					quality.valid()
+				}
+				delta := if (i & 1) == 0 { 0.5 } else { -0.5 }
+				if (i % 3) == 0 {
+					t_batch << observations.new_estimate[f64](298.15 + delta, src, mdl,
+						ts_i, units.unit_kelvin(), q_i, u)!
+				} else {
+					t_batch << observations.new_estimate[f64](25.0 + delta, src, mdl, ts_i,
+						units.unit_celsius(), q_i, u)!
+				}
+				base := if (i & 1) == 0 { 1e14 } else { -1e14 }
+				c_batch << observations.new_estimate[f64](base + 25.0, src, mdl, ts_i,
+					units.unit_meter(), q_i, u)!
+				u.destroy()
+			}
+			mut ref_t := observations.fuse_scalar_estimates_batch(t_batch, src, mdl, t20,
+				pol)!
+			defer {
+				ref_t.destroy()
+			}
+			mut ref_c := observations.fuse_scalar_estimates_batch(c_batch, src, mdl, t20,
+				pol)!
+			defer {
+				ref_c.destroy()
+			}
+			tv := ref_t.value() or { 0.0 }
+			mut tu := ref_t.uncertainty_copy()!
+			ts_val := tu.std_dev()!
+			tu.destroy()
+			cv := ref_c.value() or { 0.0 }
+			mut cu := ref_c.uncertainty_copy()!
+			cs_val := cu.std_dev()!
+			cu.destroy()
+
+			mut t_exact := ref_t.sample_time().compare_in_domain(t0)! == 0
+				&& ref_t.quality().flags() == (quality.flag_interpolated | quality.flag_clamped)
+			mut c_exact := ref_c.sample_time().compare_in_domain(t0)! == 0
+				&& ref_c.quality().flags() == (quality.flag_interpolated | quality.flag_clamped)
+			splits := [1, 2, 4, 8]!
+			for p_cnt in splits {
+				if !check_core_split_bit_exact(t_batch, p_cnt, units.unit_kelvin(), src,
+					mdl, t20, pol, tv, ts_val, ref_t.quality(), t0)!
+				{
+					t_exact = false
+				}
+				if !check_core_split_bit_exact(c_batch, p_cnt, units.unit_meter(), src,
+					mdl, t20, pol, cv, cs_val, ref_c.quality(), t0)!
+				{
+					c_exact = false
+				}
+			}
+			float_out = tv
+			float_sec = cv
+			bool_out = t_exact
+			bool_sec = c_exact
+		}
+		'est_fuse_batch_negative' {
+			mut mdl := provenance.new_model('fuse_neg', '1.0', .weighted_fusion)!
+			defer {
+				mdl.destroy()
+			}
+			mc.advance(200 * time.millisecond)!
+			t_late := provenance.from_instant(mc.monotonic_now()!)!
+			pol := observations.ReadPolicy{
+				max_age:   50 * time.millisecond
+				usability: .valid_only
+			}
+			empty := []observations.Estimate[f64]{}
+			defer {
+				unsafe { empty.free() }
+			}
+			if mut e := observations.fuse_scalar_estimates_batch(empty, src, mdl, t0, pol) {
+				e.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut u1 := uncertainty.from_std_dev(1.0)!
+			defer {
+				u1.destroy()
+			}
+			mut u_iv := uncertainty.from_interval(uncertainty.new_interval(9.0, 11.0)!)!
+			defer {
+				u_iv.destroy()
+			}
+			mut m_est := observations.new_estimate[f64](10.0, src, mdl, t0, units.unit_meter(),
+				quality.valid(), u1)!
+			defer {
+				m_est.destroy()
+			}
+			mut c_est := observations.new_estimate[f64](25.0, src, mdl, t0, units.unit_celsius(),
+				quality.valid(), u1)!
+			defer {
+				c_est.destroy()
+			}
+			mut iv_est := observations.new_estimate[f64](10.0, src, mdl, t0, units.unit_meter(),
+				quality.valid(), u_iv)!
+			defer {
+				iv_est.destroy()
+			}
+			mut abs_est := observations.new_absent_estimate[f64](src, mdl, t0, units.unit_meter(),
+				quality.unknown(.no_data)!)!
+			defer {
+				abs_est.destroy()
+			}
+			mut b_stale := [m_est]
+			mut b_unit := [m_est, c_est]
+			mut b_iv := [iv_est]
+			mut b_abs := [abs_est]
+			defer {
+				unsafe {
+					b_stale.free()
+					b_unit.free()
+					b_iv.free()
+					b_abs.free()
+				}
+			}
+			mut stale_c := 0
+			if mut e := observations.fuse_scalar_estimates_batch(b_stale, src, mdl, t_late,
+				pol)
+			{
+				e.destroy()
+			} else {
+				stale_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut unit_c := 0
+			if mut e := observations.fuse_scalar_estimates_batch(b_unit, src, mdl, t0, pol) {
+				e.destroy()
+			} else {
+				unit_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut iv_c := 0
+			if mut e := observations.fuse_scalar_estimates_batch(b_iv, src, mdl, t0, pol) {
+				e.destroy()
+			} else {
+				iv_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			mut abs_c := 0
+			if mut e := observations.fuse_scalar_estimates_batch(b_abs, src, mdl, t0, pol) {
+				e.destroy()
+			} else {
+				abs_c = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+			text_out = 'stale=${stale_c}|unit=${unit_c}|iv=${iv_c}|abs=${abs_c}'
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -342,6 +626,7 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	defer {
 		unsafe {
 			obs_json.free()
+			obs_map.free()
 			if err_code != '' {
 				err_code.free()
 			}
@@ -371,6 +656,9 @@ fn test_observations_core_contract() ! {
 		'estimate-scalar-rejects-multidim-covariance',
 		'estimate-absent-allows-no-dummy-uncertainty',
 		'estimate-scalar-fusion-converts-units-combines-quality-and-preserves-oldest-time',
+		'estimate-scalar-batch-fusion-converts-units-joins-quality-and-preserves-oldest-time',
+		'estimate-scalar-batch-fusion-partition-bit-exact-invariance',
+		'estimate-scalar-batch-fusion-rejects-empty-stale-unit-mismatch-and-interval',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'observations-core'

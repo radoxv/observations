@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.3.0
+
+- Add bounded `O(1)` amortized monotonic-deque sliding window extrema trackers `series.SlidingExtrema` (`SlidingExtremaConfig`, `Extrema`) and monotonic time-horizon `series.TimedSlidingExtrema` (`TimedSlidingExtremaConfig`) with zero post-init allocations, IEEE-754 total-order signed-zero determinism (`-0.0 < +0.0`), error-atomic NaN/Inf/overflow/regressive-time rejection, and idempotent `-gc none` `destroy()`.
+- Add persistent lower-triangular `uncertainty.CholeskyFactor` (`cholesky_from_covariance`) with `O(d^2)` orthogonal Givens `cholesky_rank1_update`, `O(d^2)` typical (`O(d^3)` 106-bit Double-Double fallback on near-singular row cancellation) orthogonal LINPACK `dchdd` `cholesky_rank1_downdate` (plus error-atomic `rank1_update_in_place` / `rank1_downdate_in_place` and `O(d^2)` `mahalanobis_sq` / `mahalanobis`), preserving immutable `Covariance` semantics and enforcing `chol_cancel_eps` consistently while separating non-PSD (`err_not_psd`), PSD-singular (`err_singular_covariance`), non-finite (`err_nan_or_inf`), and overflow (`err_overflow`).
+- Add deterministic block-compensated scalar inverse-variance fusion `uncertainty.fuse_scalar_gaussian_batch` (`ScalarFusionPart`, `reduce_scalar_gaussian_partition`, `finalize_scalar_gaussian_partitions`) and root `observations.fuse_scalar_estimates_batch` (`ScalarEstimateFusionPart`, `reduce_scalar_estimates_partition`, `finalize_scalar_estimate_partitions`) using 106-bit Dekker double-double arithmetic, integer power-of-2 exponent scaling (`frexp`/`ldexp`), canonical multi-band non-overlapping numerator expansion, and a canonical dyadic reduction tree unrolled in 64-element blocks — bit-for-bit invariant across arbitrary worker counts and unaligned splits while resisting catastrophic cancellation across arbitrary permutations and extreme dynamic ranges.
+- Add unit, boundary, negative, multiprecision differential-oracle, and 12 new DRIFT contract cases across `observations-series`, `observations-uncertainty`, and `observations-core` (72 contract cases total across 5 contracts).
+
 ## 0.2.0
 
 - Add bounded `O(log W)` running median `series.SlidingMedian`, `series.SlidingMedianConfig`, and generational handle `series.MedianSlot` backed by two indexed binary heaps (lower max-heap + upper min-heap) and a fixed-capacity slot table with O(1) FIFO eviction tracking, overflow-safe even midpoint (`[-1e308, +1e308]`), zero post-init hot-path allocations, and idempotent `-gc none` `destroy()`.
