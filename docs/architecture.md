@@ -48,11 +48,11 @@ DRIFT (`drift_v`) is strictly excluded from production code and resides only in
 
 | Module | Assigned Range | Scope |
 | --- | --- | --- |
-| `observations` | `200000..200099` | `Observation[T]`, `Estimate[T]`, freshness, unit conversion, scalar fusion |
+| `observations` | `200000..200099` | `Observation[T]`, `Estimate[T]`, freshness, unit conversion, scalar & batch fusion |
 | `observations.quality` | `200100..200199` | `Status`, `Reason`, diagnostic flags, `UsabilityPolicy`, `Quality` |
 | `observations.provenance` | `200200..200299` | `ClockDomain`, `SampleTime`, `Source`, `ModelRef` |
-| `observations.uncertainty` | `200300..200399` | `Interval`, `Covariance`, `Uncertainty`, Cholesky/Mahalanobis, Gaussian fusion |
-| `observations.series` | `200400..200499` | `Window[T]`, `WindowConfig`, `ReductionConfig`, `summarize_f64`, `estimate_mean_f64`, `SlidingMedian`, `SlidingMedianConfig`, `MedianSlot` |
+| `observations.uncertainty` | `200300..200399` | `Interval`, `Covariance`, `CholeskyFactor`, `Uncertainty`, Mahalanobis, Gaussian & batch fusion |
+| `observations.series` | `200400..200499` | `Window[T]`, `WindowConfig`, `ReductionConfig`, `summarize_f64`, `estimate_mean_f64`, `SlidingMedian`, `SlidingExtrema`, `TimedSlidingExtrema` |
 | Reserved | `200500..202999` | Future `observations` extensions |
 
 All errors are created via `base.errors.new_literal(code, category, literal_message)`

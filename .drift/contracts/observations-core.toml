@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "observations-core"
-intent = "Verify Observation[T] and Estimate[T] mandatory provenance, absence-distinct-from-zero semantics, require_fresh and ReadPolicy enforcement, linear and affine unit conversion preserving uncertainty physics, and inverse-variance scalar Estimate fusion in root module observations."
+intent = "Verify Observation[T] and Estimate[T] mandatory provenance, absence-distinct-from-zero semantics, require_fresh and ReadPolicy enforcement, linear and affine unit conversion preserving uncertainty physics, inverse-variance scalar Estimate fusion, and deterministic block-compensated batch Estimate fusion invariant to worker partitioning in root module observations."
 
 [use]
 profile = "observations-api@1"
@@ -13,8 +13,8 @@ indirect = "none"
 
 [bind]
 code = [
-  "observations.v", "observation.v", "estimate.v", "observations_test.v",
-  "observations_laws_test.v",
+  "observations.v", "observation.v", "estimate.v", "scalar_fusion_batch.v", "observations_test.v",
+  "observations_laws_test.v", "scalar_fusion_batch_test.v",
 ]
 
 [cases.observation-require-fresh-accepts-valid-reading]
@@ -128,6 +128,37 @@ then.error_code = ""
 then.float_output = { eq = 1000.0, tol = { abs = 1e-9 } }
 then.bool_output = true
 then.text_output = "status=uncertain|oldest_ts=true"
+
+[cases.estimate-scalar-batch-fusion-converts-units-joins-quality-and-preserves-oldest-time]
+at = ["unit"]
+writes = []
+when.operation = "est_fuse_batch_units_quality_oldest"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 1.0, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 0.005773502691896258, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.text_output = "status=uncertain|oldest_ts=true"
+
+[cases.estimate-scalar-batch-fusion-partition-bit-exact-invariance]
+at = ["unit"]
+writes = []
+when.operation = "est_fuse_batch_partition_bit_exact"
+then.ok = true
+then.error_code = ""
+then.float_output = { eq = 298.15, tol = { abs = 1e-12 } }
+then.float_secondary = { eq = 25.0, tol = { abs = 1e-12 } }
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.estimate-scalar-batch-fusion-rejects-empty-stale-unit-mismatch-and-interval]
+at = ["unit"]
+writes = []
+when.operation = "est_fuse_batch_negative"
+then.ok = false
+then.error_code = "200003"
+then.category = "invalid_input"
+then.text_output = "stale=200006|unit=200011|iv=200014|abs=200004"
 
 [approval]
 behavior_ref = "dr2b:513014f41ab9"

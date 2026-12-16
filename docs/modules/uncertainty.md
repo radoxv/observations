@@ -73,3 +73,23 @@ relative error margin), so affine unit conversion shifts both endpoints.
 - `fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f64, cov_b Covariance, mut dst_mean []f64, cfg CovarianceConfig) !Covariance`
   - Computes innovation covariance `S = Sigma_a + Sigma_b` (rejecting overflow with `err_overflow` and singular/cancellation-singular `S` with `err_singular_covariance`), Cholesky solve for both Kalman gains `K_a = Sigma_a * S^{-1}` and `K_b = Sigma_b * S^{-1}` (eliminating `I - K_a` cancellation), fused mean `K_b * mean_a + K_a * mean_b`, and Joseph-form covariance `K_b * Sigma_a * K_b^T + K_a * Sigma_b * K_a^T` for numerical symmetry and PSD preservation.
   - `fuse_covariance_gaussian_into` is error-atomic on `dst_mean` (writes `dst_mean` only after all checks and covariance construction succeed).
+
+## `CholeskyFactor` & `O(d^2)` Rank-1 Update / Downdate
+
+- **`CholeskyFactor`** (single-owner heap container storing lower-triangular positive-definite `L` with `L * L^T = P`, `L[i,i] > 0`, `L[i,j] == 0` for `j > i`; preserves immutable `Covariance` semantics; call `destroy()` idempotently under `-gc none`):
+  - `cholesky_from_covariance(cov Covariance) !CholeskyFactor` — strict positive-definite Cholesky factorization enforcing `chol_cancel_eps` (`err_singular_covariance` on PSD-singular matrices).
+  - `is_valid() bool`, `dim() int`, `at(row int, col int) !f64`, `copy_into(mut dst []f64) !int`
+  - `to_covariance(cfg CovarianceConfig) !Covariance` — reconstructs `L * L^T` via compensated summation and validates under `cfg`.
+  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — `O(d^2)` forward solve without refactorizing.
+  - `cholesky_rank1_update(factor CholeskyFactor, alpha f64, v []f64) !CholeskyFactor` — immutable `O(d^2)` orthogonal Givens update computing `L' L'^T = L L^T + alpha * v v^T` (`alpha >= 0`), enforcing the same `chol_cancel_eps` strict-PD factor invariant as `cholesky_from_covariance`.
+  - `cholesky_rank1_downdate(factor CholeskyFactor, alpha f64, v []f64) !CholeskyFactor` — immutable `O(d^2)` typical (`O(d^3)` 106-bit Double-Double fallback on near-singular row cancellation) orthogonal LINPACK `dchdd` downdate computing `L' L'^T = L L^T - alpha * v v^T` (`alpha >= 0`), solving `L q = v` with automatic 106-bit Double-Double upgrade on ill-conditioned/near-boundary inputs (`O(eps / (1 - ||p||^2))` conditioning) and cleanly separating non-PSD (`err_not_psd`), PSD-singular/cancellation (`err_singular_covariance`), non-finite (`err_nan_or_inf`), negative `alpha` (`err_negative_uncertainty`), and overflow (`err_overflow`).
+  - `rank1_update_in_place(alpha f64, v []f64) !`, `rank1_downdate_in_place(alpha f64, v []f64) !` — error-atomic scratch-buffered in-place updates (zero partial mutation on rejection).
+  - `clone() CholeskyFactor`, `destroy()` (idempotent).
+
+## Deterministic Block-Compensated Scalar Gaussian Batch Fusion
+
+- `pub const scalar_fusion_block_size = 64`
+- **`ScalarFusionPart`** (single-owner heap container holding maximal canonical dyadic subtrees for `[start_index .. end_index)`; call `destroy()` idempotently under `-gc none`):
+  - `is_valid() bool`, `len() int`, `start_index() int`, `end_index() int`, `clone() ScalarFusionPart`, `destroy()`
+- `fuse_scalar_gaussian_batch(means []f64, stds []f64) !(f64, f64)` — 106-bit Dekker double-double inverse-variance fusion with integer power-of-2 exponent scaling (`frexp`/`ldexp`), canonical multi-band non-overlapping numerator expansion (surviving arbitrary >110-bit cancellations across any permutation such as `[-1e308, 42.0, +1e308]`), and a canonical dyadic reduction tree unrolled in 64-element blocks (zero heap allocations on ordinary dynamic ranges); preserves bit-exact singleton `(mean, sigma)` identity (including `max_f64`) and fails closed with `err_overflow` if `fused_std` underflows to `0.0`.
+- `reduce_scalar_gaussian_partition(means []f64, stds []f64, start_index int) !ScalarFusionPart` & `finalize_scalar_gaussian_partitions(parts []ScalarFusionPart) !(f64, f64)` — independent worker/chunk map-reduce producing bit-for-bit identical output to `fuse_scalar_gaussian_batch` across arbitrary worker counts and unaligned split points; rejects empty, uninitialized, overlapping, or non-contiguous partitions.
