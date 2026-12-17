@@ -923,3 +923,271 @@ fn test_countergreen_window_linear_scale_mismatch() ! {
 	}
 	assert win.len() == 0
 }
+
+fn test_hardening_estimate_mean_standard_error_no_spurious_overflow() ! {
+	mut mc := make_manual_clock()!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	mut src := provenance.new_source('sensor/se-ext')!
+	defer {
+		src.destroy()
+	}
+	mut mdl := provenance.new_model('welford', '1.0', .sample_statistics)!
+	defer {
+		mdl.destroy()
+	}
+	pol := observations.ReadPolicy{
+		max_age:   100 * time.millisecond
+		usability: .valid_only
+	}
+
+	// Bug #6: [-1.5e308, +1.5e308] has sd = sqrt(2)*1.5e308 > max_f64 (legitimate overflow
+	// for .sample_std_dev), but standard error = 1.5e308 <= max_f64 MUST succeed.
+	mut win2 := new_window[f64](WindowConfig{
+		capacity:      4
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_celsius()
+	})!
+	defer {
+		win2.destroy()
+	}
+	mut o_lo := observations.new_observation[f64](-1.5e308, src, t0, units.unit_celsius(),
+		quality.valid())!
+	defer {
+		o_lo.destroy()
+	}
+	mut o_hi := observations.new_observation[f64](1.5e308, src, t0, units.unit_celsius(),
+		quality.valid())!
+	defer {
+		o_hi.destroy()
+	}
+	win2.push(o_lo)!
+	win2.push(o_hi)!
+
+	if mut bad_sd := estimate_mean_f64(&win2, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .sample_std_dev
+	})
+	{
+		bad_sd.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_overflow, .invalid_input)
+	}
+
+	mut est_se := estimate_mean_f64(&win2, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .standard_error
+	})!
+	defer {
+		est_se.destroy()
+	}
+	assert est_se.value() or { 1.0 } == 0.0
+	mut u_se := est_se.uncertainty_copy()!
+	got_se := u_se.std_dev()!
+	u_se.destroy()
+	assert math.abs(got_se - 1.5e308) / 1.5e308 < 1e-12
+
+	// 4 samples [+/-max_f64, +/-max_f64]: true se = max_f64 / sqrt(3) (~0.577*max_f64)
+	mut win4 := new_window[f64](WindowConfig{
+		capacity:      4
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_celsius()
+	})!
+	defer {
+		win4.destroy()
+	}
+	mut o_mneg := observations.new_observation[f64](-math.max_f64, src, t0, units.unit_celsius(),
+		quality.valid())!
+	defer {
+		o_mneg.destroy()
+	}
+	mut o_mpos := observations.new_observation[f64](math.max_f64, src, t0, units.unit_celsius(),
+		quality.valid())!
+	defer {
+		o_mpos.destroy()
+	}
+	win4.push(o_mneg)!
+	win4.push(o_mpos)!
+	win4.push(o_mneg)!
+	win4.push(o_mpos)!
+
+	mut est_se4 := estimate_mean_f64(&win4, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .standard_error
+	})!
+	defer {
+		est_se4.destroy()
+	}
+	assert est_se4.value() or { 1.0 } == 0.0
+	mut u_se4 := est_se4.uncertainty_copy()!
+	got_se4 := u_se4.std_dev()!
+	u_se4.destroy()
+	exp_se4 := math.max_f64 / math.sqrt(3.0)
+	assert math.abs(got_se4 - exp_se4) / exp_se4 < 1e-12
+}
+
+fn test_hardening_round2_estimate_mean_cancellation_and_boundary_sd() ! {
+	mut mc := make_manual_clock()!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	mut src := provenance.new_source('sensor/r2-mean')!
+	defer {
+		src.destroy()
+	}
+	mut mdl := provenance.new_model('exact', '1.0', .sample_statistics)!
+	defer {
+		mdl.destroy()
+	}
+	pol := observations.ReadPolicy{
+		max_age:   100 * time.millisecond
+		usability: .valid_only
+	}
+
+	// Adv #7a: [2^100, 3.0, -2^100] -> exact mean 1.0
+	mut win_a := new_window[f64](WindowConfig{
+		capacity:      4
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_celsius()
+	})!
+	defer {
+		win_a.destroy()
+	}
+	for v in [math.ldexp(1.0, 100), 3.0, -math.ldexp(1.0, 100)]! {
+		mut o := observations.new_observation[f64](v, src, t0, units.unit_celsius(), quality.valid())!
+		win_a.push(o)!
+		o.destroy()
+	}
+	mut est_a := estimate_mean_f64(&win_a, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .sample_std_dev
+	})!
+	defer {
+		est_a.destroy()
+	}
+	assert (est_a.value() or { 0.0 }) == 1.0
+
+	// Adv #7b: [max_f64, 3.0, -max_f64] -> exact mean 1.0
+	mut win_b := new_window[f64](WindowConfig{
+		capacity:      4
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_celsius()
+	})!
+	defer {
+		win_b.destroy()
+	}
+	for v in [math.max_f64, 3.0, -math.max_f64]! {
+		mut o := observations.new_observation[f64](v, src, t0, units.unit_celsius(), quality.valid())!
+		win_b.push(o)!
+		o.destroy()
+	}
+	mut est_b := estimate_mean_f64(&win_b, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .standard_error
+	})!
+	defer {
+		est_b.destroy()
+	}
+	assert (est_b.value() or { 0.0 }) == 1.0
+
+	// Adv #9: representable sample std_dev just below max_f64 must not falsely overflow
+	// x1 = 0x1.3333333333332p+1023, x2 = -0x1.a0e0999cb4465p+1023
+	x1 := math.f64_from_bits(u64(0x7fe3333333333332))
+	x2 := -math.f64_from_bits(u64(0x7fea0e0999cb4465))
+	mut win_sd := new_window[f64](WindowConfig{
+		capacity:      2
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_celsius()
+	})!
+	defer {
+		win_sd.destroy()
+	}
+	mut ox1 := observations.new_observation[f64](x1, src, t0, units.unit_celsius(), quality.valid())!
+	defer {
+		ox1.destroy()
+	}
+	mut ox2 := observations.new_observation[f64](x2, src, t0, units.unit_celsius(), quality.valid())!
+	defer {
+		ox2.destroy()
+	}
+	win_sd.push(ox1)!
+	win_sd.push(ox2)!
+
+	mut est_sd := estimate_mean_f64(&win_sd, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .sample_std_dev
+	})!
+	defer {
+		est_sd.destroy()
+	}
+	mut u_sd := est_sd.uncertainty_copy()!
+	got_sd := u_sd.std_dev()!
+	u_sd.destroy()
+	exp_sd := math.f64_from_bits(u64(0x7feffffffffffffe))
+	assert math.abs(got_sd - exp_sd) / exp_sd < 1e-14
+
+	// Adv-R2 #10 & Rev-R2 L3: 0.5-ULP certified nearest-even mean preserving tails > 110 bits below top
+	mut win_t := new_window[f64](WindowConfig{
+		capacity:      4
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_celsius()
+	})!
+	defer {
+		win_t.destroy()
+	}
+	for v in [4.0, math.ldexp(1.0, -51), math.ldexp(1.0, -200), 0.0]! {
+		mut o := observations.new_observation[f64](v, src, t0, units.unit_celsius(), quality.valid())!
+		win_t.push(o)!
+		o.destroy()
+	}
+	mut est_t := estimate_mean_f64(&win_t, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .min_max_interval
+	})!
+	defer {
+		est_t.destroy()
+	}
+	assert (est_t.value() or { 0.0 }) == math.nextafter(1.0, math.inf(1))
+
+	mut win_l3 := new_window[f64](WindowConfig{
+		capacity:      4
+		overflow:      .reject
+		order:         .non_decreasing
+		expected_unit: units.unit_celsius()
+	})!
+	defer {
+		win_l3.destroy()
+	}
+	for v in [math.max_f64, -math.f64_from_bits(u64(0x7fe1ccf385ebc8a0)), 1.0, math.max_f64 * 0.5]! {
+		mut o := observations.new_observation[f64](v, src, t0, units.unit_celsius(), quality.valid())!
+		win_l3.push(o)!
+		o.destroy()
+	}
+	mut est_l3 := estimate_mean_f64(&win_l3, src, mdl, t0, ReductionConfig{
+		read:             pol
+		min_samples:      2
+		uncertainty_mode: .min_max_interval
+	})!
+	defer {
+		est_l3.destroy()
+	}
+	got_l3_bits := math.f64_bits(est_l3.value() or { 0.0 })
+	assert (got_l3_bits & u64(0xffff)) == u64(0x375f)
+}

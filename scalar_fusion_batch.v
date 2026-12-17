@@ -106,37 +106,7 @@ fn convert_estimate_std_to_unit(est Estimate[f64], target units.Unit) !f64 {
 	if std_raw <= 0.0 {
 		return errors.new_literal(err_invalid_uncertainty, .invalid_input, 'scalar fusion requires strictly positive standard deviation')
 	}
-	if est.u.scale() == target.scale() {
-		return std_raw
-	}
-	src_scale := math.abs(est.u.scale())
-	dst_scale := math.abs(target.scale())
-	ratio := src_scale / dst_scale
-	mut scaled := 0.0
-	// Avoid overflow, underflow, or subnormal precision loss on extreme unit scale ratios.
-	if math.is_finite(ratio) && ratio >= 1e-290 && ratio <= 1e290 {
-		cand := std_raw * ratio
-		if math.is_finite(cand) && cand >= 1e-290 {
-			scaled = cand
-		} else {
-			mv, ev := math.frexp(std_raw)
-			ms, es := math.frexp(src_scale)
-			mt, et := math.frexp(dst_scale)
-			scaled = math.ldexp((mv * ms) / mt, ev + es - et)
-		}
-	} else {
-		mv, ev := math.frexp(std_raw)
-		ms, es := math.frexp(src_scale)
-		mt, et := math.frexp(dst_scale)
-		scaled = math.ldexp((mv * ms) / mt, ev + es - et)
-	}
-	if !math.is_finite(scaled) {
-		return errors.new_literal(err_overflow, .invalid_input, 'converted estimate standard deviation overflow')
-	}
-	if scaled <= 0.0 {
-		return errors.new_literal(err_overflow, .invalid_input, 'converted standard deviation underflowed to zero')
-	}
-	return scaled
+	return scale_by_unit_ratio(std_raw, est.u.scale(), target.scale(), 1, true)
 }
 
 fn map_batch_fusion_err(err IError) IError {

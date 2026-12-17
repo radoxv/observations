@@ -89,7 +89,298 @@ fn validate_scalar_unc[T](unc uncertainty.Uncertainty) ! {
 	}
 }
 
-fn convert_scalar_unit(val f64, src units.Unit, target units.Unit) !f64 {
+struct ObsTerm {
+	m   f64
+	exp int
+}
+
+struct ObsDD {
+	hi  f64
+	lo  f64
+	exp int
+}
+
+@[inline]
+fn obs_term_from_scaled(val f64, exp int) ObsTerm {
+	if val == 0.0 {
+		return ObsTerm{}
+	}
+	m, e := math.frexp(val)
+	return ObsTerm{
+		m:   m
+		exp: exp + e
+	}
+}
+
+@[inline]
+fn obs_term_two_sum(a ObsTerm, b ObsTerm) (ObsTerm, ObsTerm) {
+	if a.m == 0.0 {
+		return b, ObsTerm{}
+	}
+	if b.m == 0.0 {
+		return a, ObsTerm{}
+	}
+	x := if a.exp >= b.exp { a } else { b }
+	y := if a.exp >= b.exp { b } else { a }
+	diff := x.exp - y.exp
+	if diff >= 55 {
+		return x, y
+	}
+	ym := math.ldexp(y.m, -diff)
+	s := x.m + ym
+	ax := if x.m < 0.0 { -x.m } else { x.m }
+	ay := if ym < 0.0 { -ym } else { ym }
+	err := if ax >= ay { ym - (s - x.m) } else { x.m - (s - ym) }
+	hi := if s == 0.0 { ObsTerm{} } else { obs_term_from_scaled(s, x.exp) }
+	lo := if err == 0.0 { ObsTerm{} } else { obs_term_from_scaled(err, x.exp) }
+	if hi.m == 0.0 {
+		return lo, ObsTerm{}
+	}
+	return hi, lo
+}
+
+@[inline]
+fn obs_prod_terms(a f64, b f64) (ObsTerm, ObsTerm) {
+	if a == 0.0 || b == 0.0 {
+		return ObsTerm{}, ObsTerm{}
+	}
+	ma, ea := math.frexp(a)
+	mb, eb := math.frexp(b)
+	p := ma * mb
+	e := math.fma(ma, mb, -p)
+	exp := ea + eb
+	return obs_term_from_scaled(p, exp), obs_term_from_scaled(e, exp)
+}
+
+@[inline]
+fn obs_prod_terms_exp(a f64, b f64, extra_exp int) (ObsTerm, ObsTerm) {
+	if a == 0.0 || b == 0.0 {
+		return ObsTerm{}, ObsTerm{}
+	}
+	ma, ea := math.frexp(a)
+	mb, eb := math.frexp(b)
+	p := ma * mb
+	e := math.fma(ma, mb, -p)
+	exp := ea + eb + extra_exp
+	return obs_term_from_scaled(p, exp), obs_term_from_scaled(e, exp)
+}
+
+fn obs_reduce_terms(in_terms [12]ObsTerm, in_n int) (ObsTerm, ObsTerm, int) {
+	mut buf := [16]ObsTerm{}
+	mut n := 0
+	for k := 0; k < in_n; k++ {
+		x := in_terms[k]
+		if x.m == 0.0 {
+			continue
+		}
+		mut q := x
+		mut out := 0
+		for i := 0; i < n; i++ {
+			hi, lo := obs_term_two_sum(q, buf[i])
+			if lo.m != 0.0 {
+				buf[out] = lo
+				out++
+			}
+			q = hi
+		}
+		if q.m != 0.0 {
+			buf[out] = q
+			out++
+		}
+		n = out
+	}
+	if n > 1 {
+		mut q := buf[n - 1]
+		mut bottom := n - 1
+		for i := n - 2; i >= 0; i-- {
+			hi, lo := obs_term_two_sum(q, buf[i])
+			if lo.m != 0.0 {
+				buf[bottom] = hi
+				bottom--
+				q = lo
+			} else {
+				q = hi
+			}
+		}
+		buf[bottom] = q
+		mut top_idx := 0
+		for i := bottom + 1; i < n; i++ {
+			hi, lo := obs_term_two_sum(buf[i], q)
+			if lo.m != 0.0 {
+				buf[top_idx] = lo
+				top_idx++
+			}
+			q = hi
+		}
+		if q.m != 0.0 {
+			buf[top_idx] = q
+			top_idx++
+		}
+		n = top_idx
+	}
+	if n == 0 {
+		return ObsTerm{}, ObsTerm{}, 0
+	}
+	if n == 1 {
+		return buf[0], ObsTerm{}, 1
+	}
+	return buf[n - 1], buf[n - 2], n
+}
+
+@[inline]
+fn obs_dd_norm(hi f64, lo f64, exp int) ObsDD {
+	if hi == 0.0 && lo == 0.0 {
+		return ObsDD{}
+	}
+	s := hi + lo
+	if s == 0.0 {
+		return ObsDD{}
+	}
+	ah := if hi < 0.0 { -hi } else { hi }
+	al := if lo < 0.0 { -lo } else { lo }
+	e := if ah >= al { lo - (s - hi) } else { hi - (s - lo) }
+	mh, sh := math.frexp(s)
+	ml := math.ldexp(e, -sh)
+	return ObsDD{
+		hi:  mh
+		lo:  ml
+		exp: exp + sh
+	}
+}
+
+@[inline]
+fn obs_dd_from_f64(x f64) ObsDD {
+	if x == 0.0 {
+		return ObsDD{}
+	}
+	m, e := math.frexp(x)
+	return ObsDD{
+		hi:  m
+		lo:  0.0
+		exp: e
+	}
+}
+
+@[inline]
+fn obs_dd_mul(a ObsDD, b ObsDD) ObsDD {
+	if a.hi == 0.0 || b.hi == 0.0 {
+		return ObsDD{}
+	}
+	ph := a.hi * b.hi
+	pl := math.fma(a.hi, b.hi, -ph)
+	return obs_dd_norm(ph, pl + a.hi * b.lo + a.lo * b.hi, a.exp + b.exp)
+}
+
+@[inline]
+fn obs_dd_div(a ObsDD, b ObsDD) ObsDD {
+	if a.hi == 0.0 {
+		return ObsDD{}
+	}
+	q1 := a.hi / b.hi
+	ph := q1 * b.hi
+	pl := math.fma(q1, b.hi, -ph)
+	r1 := a.hi - ph
+	r2 := (a.lo - pl) - q1 * b.lo
+	q2 := (r1 + r2) / b.hi
+	return obs_dd_norm(q1, q2, a.exp - b.exp)
+}
+
+fn obs_dd_to_f64_exact(a ObsDD) f64 {
+	if a.hi == 0.0 {
+		return 0.0
+	}
+	if a.exp >= -1021 {
+		return math.ldexp(a.hi + a.lo, a.exp)
+	}
+	if a.exp < -1074 {
+		return 0.0
+	}
+	shift := a.exp + 1074
+	sign := if a.hi < 0.0 { -1.0 } else { 1.0 }
+	sh := math.ldexp(if a.hi < 0.0 { -a.hi } else { a.hi }, shift)
+	sl := math.ldexp(if a.hi < 0.0 { -a.lo } else { a.lo }, shift)
+	mut whole := math.floor(sh)
+	mut frac := sh - whole
+	if frac == 0.0 && sl < 0.0 {
+		whole -= 1.0
+		frac = 1.0
+	}
+	mut inc := false
+	if frac > 0.5 {
+		inc = true
+	} else if frac == 0.5 {
+		if sl > 0.0 {
+			inc = true
+		} else if sl == 0.0 && (whole * 0.5 != math.floor(whole * 0.5)) {
+			inc = true
+		}
+	}
+	if inc {
+		whole += 1.0
+	}
+	if whole == 0.0 {
+		return 0.0
+	}
+	return sign * math.ldexp(whole, -1074)
+}
+
+fn obs_exact_sign_residual(val f64, src_scale f64, src_off f64, dst_off f64, r f64, dst_scale f64) int {
+	p_hi, p_lo := obs_prod_terms(val, src_scale)
+	rt_hi, rt_lo := obs_prod_terms(-r, dst_scale)
+	terms := [p_lo, p_hi, obs_term_from_scaled(src_off, 0), obs_term_from_scaled(-dst_off, 0),
+		rt_lo, rt_hi, ObsTerm{}, ObsTerm{}, ObsTerm{}, ObsTerm{}, ObsTerm{}, ObsTerm{}]!
+	top, _, n := obs_reduce_terms(terms, 6)
+	if n == 0 {
+		return 0
+	}
+	return if top.m > 0.0 { 1 } else { -1 }
+}
+
+// Exact sign of 2*(val*src_scale + src_off - dst_off) - (r + adj)*dst_scale without forming r + adj.
+fn obs_exact_sign_midpoint(val f64, src_scale f64, src_off f64, dst_off f64, r f64, adj f64, dst_scale f64) int {
+	p_hi, p_lo := obs_prod_terms_exp(val, src_scale, 1)
+	r_hi, r_lo := obs_prod_terms(-r, dst_scale)
+	a_hi, a_lo := obs_prod_terms(-adj, dst_scale)
+	terms := [p_lo, p_hi, obs_term_from_scaled(src_off, 1), obs_term_from_scaled(-dst_off, 1),
+		r_lo, r_hi, a_lo, a_hi, ObsTerm{}, ObsTerm{}, ObsTerm{}, ObsTerm{}]!
+	top, _, n := obs_reduce_terms(terms, 8)
+	if n == 0 {
+		return 0
+	}
+	return if top.m > 0.0 { 1 } else { -1 }
+}
+
+// Exact sign of 2*val*src_scale^p - (r + adj)*dst_scale^p (p in {1, 2}) for 0.5-ULP rounding.
+fn obs_scale_ratio_sign_midpoint(val f64, src_scale f64, dst_scale f64, power int, r f64, adj f64) int {
+	if power == 1 {
+		p_hi, p_lo := obs_prod_terms_exp(val, src_scale, 1)
+		r_hi, r_lo := obs_prod_terms(-r, dst_scale)
+		a_hi, a_lo := obs_prod_terms(-adj, dst_scale)
+		terms := [p_lo, p_hi, r_lo, r_hi, a_lo, a_hi, ObsTerm{}, ObsTerm{}, ObsTerm{}, ObsTerm{},
+			ObsTerm{}, ObsTerm{}]!
+		top, _, n := obs_reduce_terms(terms, 6)
+		if n == 0 {
+			return 0
+		}
+		return if top.m > 0.0 { 1 } else { -1 }
+	}
+	s2_hi, s2_lo := obs_prod_terms(src_scale, src_scale)
+	d2_hi, d2_lo := obs_prod_terms(dst_scale, dst_scale)
+	v1_hi, v1_lo := obs_prod_terms_exp(val, s2_hi.m, s2_hi.exp + 1)
+	v2_hi, v2_lo := obs_prod_terms_exp(val, s2_lo.m, s2_lo.exp + 1)
+	r1_hi, r1_lo := obs_prod_terms_exp(-r, d2_hi.m, d2_hi.exp)
+	r2_hi, r2_lo := obs_prod_terms_exp(-r, d2_lo.m, d2_lo.exp)
+	a1_hi, a1_lo := obs_prod_terms_exp(-adj, d2_hi.m, d2_hi.exp)
+	a2_hi, a2_lo := obs_prod_terms_exp(-adj, d2_lo.m, d2_lo.exp)
+	terms := [v1_lo, v1_hi, v2_lo, v2_hi, r1_lo, r1_hi, r2_lo, r2_hi, a1_lo, a1_hi, a2_lo, a2_hi]!
+	top, _, n := obs_reduce_terms(terms, 12)
+	if n == 0 {
+		return 0
+	}
+	return if top.m > 0.0 { 1 } else { -1 }
+}
+
+fn convert_scalar_unit_directed(val f64, src units.Unit, target units.Unit, dir int) !f64 {
 	if !src.is_valid() || !target.is_valid() {
 		return errors.new_literal(err_invalid_unit, .invalid_input, 'invalid unit in conversion')
 	}
@@ -102,28 +393,180 @@ fn convert_scalar_unit(val f64, src units.Unit, target units.Unit) !f64 {
 	if src.scale() == target.scale() && src.offset() == target.offset() {
 		return val
 	}
-	off_diff := src.offset() - target.offset()
-	if !math.is_finite(off_diff) {
-		return errors.new_literal(err_overflow, .invalid_input, 'unit offset difference overflow')
+	p_hi, p_lo := obs_prod_terms(val, src.scale())
+	terms := [p_lo, p_hi, obs_term_from_scaled(src.offset(), 0),
+		obs_term_from_scaled(-target.offset(), 0), ObsTerm{}, ObsTerm{}, ObsTerm{}, ObsTerm{},
+		ObsTerm{}, ObsTerm{}, ObsTerm{}, ObsTerm{}]!
+	top, sec, n := obs_reduce_terms(terms, 4)
+	if n == 0 {
+		return 0.0
 	}
-	ratio := src.scale() / target.scale()
-	mut val_part := 0.0
-	if val == 0.0 {
-		val_part = 0.0
-	} else if math.is_finite(ratio) && ratio != 0.0 && math.is_finite(val * ratio) {
-		val_part = val * ratio
-	} else {
-		mv, ev := math.frexp(val)
-		ms, es := math.frexp(src.scale())
-		mt, et := math.frexp(target.scale())
-		val_part = math.ldexp((mv * ms) / mt, ev + es - et)
+	mut num_dd := ObsDD{
+		hi:  top.m
+		lo:  0.0
+		exp: top.exp
 	}
-	off_part := if off_diff == 0.0 { 0.0 } else { off_diff / target.scale() }
-	res := val_part + off_part
-	if !math.is_finite(val_part) || !math.is_finite(off_part) || !math.is_finite(res) {
+	if n >= 2 {
+		diff := top.exp - sec.exp
+		if diff <= 110 {
+			num_dd = obs_dd_norm(top.m, math.ldexp(sec.m, -diff), top.exp)
+		}
+	}
+	q_dd := obs_dd_div(num_dd, obs_dd_from_f64(target.scale()))
+	mut res := obs_dd_to_f64_exact(q_dd)
+	if !math.is_finite(res) {
+		if dir == 0 {
+			// Certify exact overflow midpoint +/-(max_f64 + 0.5*ULP(max_f64)) before rejecting
+			// (a negative tail > 110 bits below top can pull exact value below the overflow tie).
+			pos_ov := res > 0.0
+			half_ulp := math.ldexp(1.0, 970)
+			ov_hi, ov_lo := obs_prod_terms(if pos_ov { -math.max_f64 } else { math.max_f64 },
+				target.scale())
+			hu_hi, hu_lo := obs_prod_terms(if pos_ov { -half_ulp } else { half_ulp },
+				target.scale())
+			np_hi, np_lo := obs_prod_terms(val, src.scale())
+			ov_terms := [np_lo, np_hi, obs_term_from_scaled(src.offset(), 0),
+				obs_term_from_scaled(-target.offset(), 0), ov_lo, ov_hi, hu_lo, hu_hi, ObsTerm{},
+				ObsTerm{}, ObsTerm{}, ObsTerm{}]!
+			ov_top, _, ov_n := obs_reduce_terms(ov_terms, 8)
+			if ov_n > 0 && ((pos_ov && ov_top.m < 0.0) || (!pos_ov && ov_top.m > 0.0)) {
+				return if pos_ov { math.max_f64 } else { -math.max_f64 }
+			}
+		}
 		return errors.new_literal(err_overflow, .invalid_input, 'unit conversion overflow')
 	}
+	sgn := obs_exact_sign_residual(val, src.scale(), src.offset(), target.offset(), res,
+		target.scale())
+	if dir != 0 {
+		if dir < 0 && sgn < 0 {
+			res = math.nextafter(if res == 0.0 { 0.0 } else { res }, math.inf(-1))
+		} else if dir > 0 && sgn > 0 {
+			res = math.nextafter(if res == 0.0 { 0.0 } else { res }, math.inf(1))
+		}
+		if !math.is_finite(res) {
+			return errors.new_literal(err_overflow, .invalid_input, 'unit conversion overflow')
+		}
+		return res
+	}
+	if sgn != 0 {
+		r_norm := if res == 0.0 { 0.0 } else { res }
+		adj := math.nextafter(r_norm, if sgn > 0 { math.inf(1) } else { math.inf(-1) })
+		if !math.is_finite(adj) {
+			// res == +/-max_f64 and exact lies beyond it: compare exact against +/- (max_f64 + 0.5*ULP).
+			half_ulp := math.ldexp(1.0, 970)
+			ov_hi, ov_lo := obs_prod_terms(if sgn > 0 { -math.max_f64 } else { math.max_f64 },
+				target.scale())
+			hu_hi, hu_lo := obs_prod_terms(if sgn > 0 { -half_ulp } else { half_ulp },
+				target.scale())
+			np_hi, np_lo := obs_prod_terms(val, src.scale())
+			ov_terms := [np_lo, np_hi, obs_term_from_scaled(src.offset(), 0),
+				obs_term_from_scaled(-target.offset(), 0), ov_lo, ov_hi, hu_lo, hu_hi, ObsTerm{},
+				ObsTerm{}, ObsTerm{}, ObsTerm{}]!
+			ov_top, _, ov_n := obs_reduce_terms(ov_terms, 8)
+			if ov_n == 0 || (sgn > 0 && ov_top.m > 0.0) || (sgn < 0 && ov_top.m < 0.0) {
+				return errors.new_literal(err_overflow, .invalid_input, 'unit conversion overflow')
+			}
+			return res
+		}
+		sm := obs_exact_sign_midpoint(val, src.scale(), src.offset(), target.offset(),
+			r_norm, adj, target.scale())
+		is_odd := (math.f64_bits(r_norm) & u64(1)) == 1
+		if (sgn > 0 && (sm > 0 || (sm == 0 && is_odd)))
+			|| (sgn < 0 && (sm < 0 || (sm == 0 && is_odd))) {
+			res = adj
+		}
+	}
 	return res
+}
+
+fn convert_scalar_unit(val f64, src units.Unit, target units.Unit) !f64 {
+	return convert_scalar_unit_directed(val, src, target, 0)
+}
+
+fn scale_by_unit_ratio(val f64, src_scale f64, dst_scale f64, power int, reject_underflow bool) !f64 {
+	if val == 0.0 {
+		return 0.0
+	}
+	if src_scale == dst_scale {
+		return val
+	}
+	v_dd := obs_dd_from_f64(val)
+	s_dd := obs_dd_from_f64(src_scale)
+	d_dd := obs_dd_from_f64(dst_scale)
+	q_dd := if power == 1 {
+		obs_dd_div(obs_dd_mul(v_dd, s_dd), d_dd)
+	} else {
+		obs_dd_div(obs_dd_mul(v_dd, obs_dd_mul(s_dd, s_dd)), obs_dd_mul(d_dd, d_dd))
+	}
+	mut scaled := obs_dd_to_f64_exact(q_dd)
+	if !math.is_finite(scaled) {
+		return errors.new_literal(err_overflow, .invalid_input, 'converted uncertainty overflow')
+	}
+	// Certify exact 0.5-ULP nearest-even rounding against exact expanded products,
+	// eliminating subnormal/midpoint double rounding across all finite ratios.
+	r_norm := if scaled == 0.0 { 0.0 } else { scaled }
+	s0 := obs_scale_ratio_sign_midpoint(val, src_scale, dst_scale, power, r_norm, r_norm)
+	if s0 != 0 {
+		adj := math.nextafter(r_norm, if s0 > 0 { math.inf(1) } else { math.inf(-1) })
+		if !math.is_finite(adj) {
+			// Check exact threshold +/- (max_f64 + 2^970) via 2*num - 2*(+/-max_f64)*den - (+/-2^971)*den.
+			ulpm := math.ldexp(1.0, 971)
+			t_max := if s0 > 0 { math.max_f64 } else { -math.max_f64 }
+			t_hu := if s0 > 0 { ulpm } else { -ulpm }
+			mut ov_sgn := 0
+			if power == 1 {
+				p_hi, p_lo := obs_prod_terms_exp(val, src_scale, 1)
+				m_hi, m_lo := obs_prod_terms_exp(-t_max, dst_scale, 1)
+				u_hi, u_lo := obs_prod_terms(-t_hu, dst_scale)
+				ov_terms := [p_lo, p_hi, m_lo, m_hi, u_lo, u_hi, ObsTerm{}, ObsTerm{}, ObsTerm{},
+					ObsTerm{}, ObsTerm{}, ObsTerm{}]!
+				ov_top, _, ov_n := obs_reduce_terms(ov_terms, 6)
+				ov_sgn = if ov_n == 0 {
+					0
+				} else if ov_top.m > 0.0 {
+					1
+				} else {
+					-1
+				}
+			} else {
+				s2_hi, s2_lo := obs_prod_terms(src_scale, src_scale)
+				d2_hi, d2_lo := obs_prod_terms(dst_scale, dst_scale)
+				v1_hi, v1_lo := obs_prod_terms_exp(val, s2_hi.m, s2_hi.exp + 1)
+				v2_hi, v2_lo := obs_prod_terms_exp(val, s2_lo.m, s2_lo.exp + 1)
+				m1_hi, m1_lo := obs_prod_terms_exp(-t_max, d2_hi.m, d2_hi.exp + 1)
+				m2_hi, m2_lo := obs_prod_terms_exp(-t_max, d2_lo.m, d2_lo.exp + 1)
+				u1_hi, u1_lo := obs_prod_terms_exp(-t_hu, d2_hi.m, d2_hi.exp)
+				u2_hi, u2_lo := obs_prod_terms_exp(-t_hu, d2_lo.m, d2_lo.exp)
+				ov_terms := [v1_lo, v1_hi, v2_lo, v2_hi, m1_lo, m1_hi, m2_lo, m2_hi, u1_lo, u1_hi,
+					u2_lo, u2_hi]!
+				ov_top, _, ov_n := obs_reduce_terms(ov_terms, 12)
+				ov_sgn = if ov_n == 0 {
+					0
+				} else if ov_top.m > 0.0 {
+					1
+				} else {
+					-1
+				}
+			}
+			if ov_sgn == 0 || (s0 > 0 && ov_sgn > 0) || (s0 < 0 && ov_sgn < 0) {
+				return errors.new_literal(err_overflow, .invalid_input, 'converted uncertainty overflow')
+			}
+			return scaled
+		}
+		sm := obs_scale_ratio_sign_midpoint(val, src_scale, dst_scale, power, r_norm, adj)
+		is_odd := (math.f64_bits(r_norm) & u64(1)) == 1
+		if (s0 > 0 && (sm > 0 || (sm == 0 && is_odd)))
+			|| (s0 < 0 && (sm < 0 || (sm == 0 && is_odd))) {
+			scaled = adj
+		}
+	}
+	if !math.is_finite(scaled) {
+		return errors.new_literal(err_overflow, .invalid_input, 'converted uncertainty overflow')
+	}
+	if reject_underflow && scaled == 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'converted uncertainty underflowed to zero')
+	}
+	return scaled
 }
 
 fn convert_uncertainty_f64(unc uncertainty.Uncertainty, src_u units.Unit, target units.Unit) !uncertainty.Uncertainty {
@@ -132,16 +575,14 @@ fn convert_uncertainty_f64(unc uncertainty.Uncertainty, src_u units.Unit, target
 	}
 	match unc.kind() {
 		.scalar_std_dev {
-			ratio := src_u.scale() / target.scale()
-			if !math.is_finite(ratio) || ratio == 0.0 {
-				return errors.new_literal(err_overflow, .invalid_input, 'unit scale ratio overflow or underflow')
-			}
-			return unc.scale_linear(ratio) or { return map_unc_err(err) }
+			raw_std := unc.std_dev() or { return map_unc_err(err) }
+			scaled := scale_by_unit_ratio(raw_std, src_u.scale(), target.scale(), 1, true)!
+			return uncertainty.from_std_dev(scaled) or { return map_unc_err(err) }
 		}
 		.interval {
 			iv := unc.interval() or { return map_unc_err(err) }
-			lo_v := convert_scalar_unit(iv.lower(), src_u, target)!
-			hi_v := convert_scalar_unit(iv.upper(), src_u, target)!
+			lo_v := convert_scalar_unit_directed(iv.lower(), src_u, target, -1)!
+			hi_v := convert_scalar_unit_directed(iv.upper(), src_u, target, 1)!
 			next_iv := if lo_v <= hi_v {
 				uncertainty.new_interval(lo_v, hi_v) or { return map_unc_err(err) }
 			} else {
@@ -150,11 +591,20 @@ fn convert_uncertainty_f64(unc uncertainty.Uncertainty, src_u units.Unit, target
 			return uncertainty.from_interval(next_iv) or { return map_unc_err(err) }
 		}
 		.covariance {
-			ratio := src_u.scale() / target.scale()
-			if !math.is_finite(ratio) || ratio == 0.0 {
-				return errors.new_literal(err_overflow, .invalid_input, 'unit scale ratio overflow or underflow')
+			mut cov := unc.covariance_copy() or { return map_unc_err(err) }
+			defer {
+				cov.destroy()
 			}
-			return unc.scale_linear(ratio) or { return map_unc_err(err) }
+			if cov.dim() != 1 {
+				return errors.new_literal(err_invalid_uncertainty, .invalid_input, 'scalar unit conversion requires 1x1 covariance')
+			}
+			v0 := cov.variance_at(0) or { return map_unc_err(err) }
+			sv := scale_by_unit_ratio(v0, src_u.scale(), target.scale(), 2, true)!
+			mut sc := uncertainty.new_isotropic_covariance(1, sv) or { return map_unc_err(err) }
+			defer {
+				sc.destroy()
+			}
+			return uncertainty.from_covariance(sc) or { return map_unc_err(err) }
 		}
 		.unset {
 			return errors.new_literal(err_invalid_uncertainty, .invalid_input, 'unset uncertainty kind')

@@ -330,25 +330,20 @@ pub fn fuse_scalar_estimates(a Estimate[f64], b Estimate[f64], fused_source prov
 		return errors.new_literal(err_invalid_estimate, .invalid_input, 'invalid fusion source, model, or timestamp')
 	}
 	val_a := a.require_fresh_with_policy(now, policy)!
-	_ := b.require_fresh_with_policy(now, policy)!
+	val_b_raw := b.require_fresh_with_policy(now, policy)!
 	if !a.u.dimension().equals(b.u.dimension()) {
 		return errors.new_literal(err_unit_mismatch, .invalid_input, 'incompatible estimate unit dimensions for fusion')
 	}
-	mut b_conv := convert_estimate_f64(b, a.u)!
-	defer {
-		b_conv.destroy()
-	}
-	val_b := b_conv.value() or {
-		return errors.new_literal(err_missing_value, .not_found, 'estimate has no value')
-	}
+	val_b := convert_scalar_unit(val_b_raw, b.u, a.u)!
 	std_a := a.unc.std_dev() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_uncertainty, .invalid_input, 'scalar fusion requires scalar std_dev or 1x1 covariance')
 	}
-	std_b := b_conv.unc.std_dev() or {
+	std_b_raw := b.unc.std_dev() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_uncertainty, .invalid_input, 'scalar fusion requires scalar std_dev or 1x1 covariance')
 	}
+	std_b := scale_by_unit_ratio(std_b_raw, b.u.scale(), a.u.scale(), 1, true)!
 	fused_val, fused_std := uncertainty.fuse_scalar_gaussian(val_a, std_a, val_b, std_b) or {
 		c := errors.code_of(err)
 		errors.destroy_error(err)

@@ -345,4 +345,142 @@ fn test_scalar_fusion_batch_multiprecision_decimal_oracle_vectors() ! {
 	mmw, smw := fuse_scalar_gaussian_batch(mw_m, mw_s)!
 	assert math.abs(mmw - 4.18181818181818166e+00) < 1e-14
 	assert math.abs(smw - 4.52267016866645444e-01) < 1e-14
+
+	// 10. Adv #8: multi-tier cancellation across 3 bands [2^150, 2^96, 2^55, 8, -2^150, -2^96, -2^55, 0] -> exact 1.0
+	mt_m := [math.ldexp(1.0, 150), math.ldexp(1.0, 96), math.ldexp(1.0, 55), 8.0,
+		-math.ldexp(1.0, 150), -math.ldexp(1.0, 96), -math.ldexp(1.0, 55), 0.0]
+	mt_s := [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+	defer {
+		unsafe {
+			mt_m.free()
+			mt_s.free()
+		}
+	}
+	mmt, _ := fuse_scalar_gaussian_batch(mt_m, mt_s)!
+	assert mmt == 1.0
+
+	// 11. Adv-R2 #6: exact 2-element weighted cancellation [2^900, -169*2^900] with stds [1, 13] -> exact 0.0
+	// Bit-exact across whole batch and split [0..1)+[1..2).
+	w2_m := [math.ldexp(1.0, 900), -169.0 * math.ldexp(1.0, 900)]
+	w2_s := [1.0, 13.0]
+	defer {
+		unsafe {
+			w2_m.free()
+			w2_s.free()
+		}
+	}
+	mw2, sw2 := fuse_scalar_gaussian_batch(w2_m, w2_s)!
+	assert mw2 == 0.0
+	mut wp0 := reduce_scalar_gaussian_partition(w2_m[0..1], w2_s[0..1], 0)!
+	defer {
+		wp0.destroy()
+	}
+	mut wp1 := reduce_scalar_gaussian_partition(w2_m[1..2], w2_s[1..2], 1)!
+	defer {
+		wp1.destroy()
+	}
+	mut wparts := [wp0, wp1]
+	defer {
+		unsafe { wparts.free() }
+	}
+	mw2_p, sw2_p := finalize_scalar_gaussian_partitions(wparts)!
+	assert math.f64_bits(mw2_p) == math.f64_bits(mw2)
+	assert math.f64_bits(sw2_p) == math.f64_bits(sw2)
+
+	// 12. Adv-R4 #3: 3-element weighted cancellation [2^900, -169*2^900, 1] with stds [1, 13, 1] -> exact 169/339
+	w3_m := [math.ldexp(1.0, 900), -169.0 * math.ldexp(1.0, 900), 1.0]
+	w3_s := [1.0, 13.0, 1.0]
+	defer {
+		unsafe {
+			w3_m.free()
+			w3_s.free()
+		}
+	}
+	mw3, _ := fuse_scalar_gaussian_batch(w3_m, w3_s)!
+	exp_w3 := 169.0 / 339.0
+	assert math.abs(mw3 - exp_w3) < 1e-15
+
+	// 13. Adv-R5 #3: equal non-dyadic sigmas [3, 3, 3] with exact canceling means [1, 4, -5]*2^900 -> exact 0.0
+	eq3_m := [math.ldexp(1.0, 900), 4.0 * math.ldexp(1.0, 900), -5.0 * math.ldexp(1.0, 900)]
+	eq3_s := [3.0, 3.0, 3.0]
+	defer {
+		unsafe {
+			eq3_m.free()
+			eq3_s.free()
+		}
+	}
+	meq3, seq3 := fuse_scalar_gaussian_batch(eq3_m, eq3_s)!
+	assert meq3 == 0.0
+	assert math.abs(seq3 - (3.0 / math.sqrt(3.0))) < 1e-14
+	mut eqp0 := reduce_scalar_gaussian_partition(eq3_m[0..1], eq3_s[0..1], 0)!
+	defer {
+		eqp0.destroy()
+	}
+	mut eqp1 := reduce_scalar_gaussian_partition(eq3_m[1..3], eq3_s[1..3], 1)!
+	defer {
+		eqp1.destroy()
+	}
+	mut eqparts := [eqp0, eqp1]
+	defer {
+		unsafe { eqparts.free() }
+	}
+	meq3_p, seq3_p := finalize_scalar_gaussian_partitions(eqparts)!
+	assert math.f64_bits(meq3_p) == math.f64_bits(meq3)
+	assert math.f64_bits(seq3_p) == math.f64_bits(seq3)
+
+	// 14. Adv-R6 HIGH #2: mixed partitions with equal-sigma canceling subgroup
+	// [2^900, 4*2^900, -5*2^900, 0] with sigmas [3, 3, 3, 1] -> exact 0.0 across all splits!
+	mix_m := [math.ldexp(1.0, 900), 4.0 * math.ldexp(1.0, 900), -5.0 * math.ldexp(1.0, 900), 0.0]
+	mix_s := [3.0, 3.0, 3.0, 1.0]
+	defer {
+		unsafe {
+			mix_m.free()
+			mix_s.free()
+		}
+	}
+	mmix, smix := fuse_scalar_gaussian_batch(mix_m, mix_s)!
+	assert math.f64_bits(mmix) == math.f64_bits(0.0)
+	assert math.abs(smix - (math.sqrt(3.0) / 2.0)) < 1e-14
+	mut mp0 := reduce_scalar_gaussian_partition(mix_m[0..3], mix_s[0..3], 0)!
+	defer {
+		mp0.destroy()
+	}
+	mut mp1 := reduce_scalar_gaussian_partition(mix_m[3..4], mix_s[3..4], 3)!
+	defer {
+		mp1.destroy()
+	}
+	mut mparts := [mp0, mp1]
+	defer {
+		unsafe { mparts.free() }
+	}
+	mmix_p, smix_p := finalize_scalar_gaussian_partitions(mparts)!
+	assert math.f64_bits(mmix_p) == math.f64_bits(mmix)
+	assert math.f64_bits(smix_p) == math.f64_bits(smix)
+
+	// 15. Adv-R6 LOW #1: exact sticky-bit rounding [4, 2^-51, 2^-200, 0] -> nextafter(1.0, +inf)
+	// and canonical +0.0 across permutations of [-0.0, +0.0, +0.0].
+	stk_m := [4.0, math.ldexp(1.0, -51), math.ldexp(1.0, -200), 0.0]
+	stk_s := [3.0, 3.0, 3.0, 3.0]
+	defer {
+		unsafe {
+			stk_m.free()
+			stk_s.free()
+		}
+	}
+	mstk, _ := fuse_scalar_gaussian_batch(stk_m, stk_s)!
+	assert math.f64_bits(mstk) == math.f64_bits(math.nextafter(1.0, math.inf(1)))
+	zneg_m := [-0.0, 0.0, 0.0]
+	zpos_m := [0.0, -0.0, 0.0]
+	z_s := [1.0, 1.0, 1.0]
+	defer {
+		unsafe {
+			zneg_m.free()
+			zpos_m.free()
+			z_s.free()
+		}
+	}
+	mz1, _ := fuse_scalar_gaussian_batch(zneg_m, z_s)!
+	mz2, _ := fuse_scalar_gaussian_batch(zpos_m, z_s)!
+	assert math.f64_bits(mz1) == math.f64_bits(0.0)
+	assert math.f64_bits(mz2) == math.f64_bits(0.0)
 }
