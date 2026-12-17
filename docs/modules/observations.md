@@ -85,9 +85,9 @@ Single-owner heap type: call `destroy()` under `-gc none`.
   - Validates dimensional compatibility via `kernels.units`.
   - For present values, converts value via `units.Quantity.convert(target)`.
   - For attached uncertainty, let `r = src.scale() / target.scale()`:
-    - `.scalar_std_dev`: scales by `|r|` (affine offset cancels in differences!).
-    - `.interval`: converts both absolute endpoints `[convert(lo), convert(hi)]` with affine offset preserved.
-    - `.covariance`: scales via `scale_linear(r)` (entries multiply by `r^2`, e.g. `4.0 m^2 -> 4e-6 km^2`).
+    - `.scalar_std_dev`: scales by `|r|` via exponent-safe 106-bit scaling (affine offset cancels in differences; positive values underflowing to `0.0` fail closed with `err_overflow`).
+    - `.interval`: converts both absolute endpoints with exact directed outward rounding so the converted enclosure contains the exact affine-transformed endpoints.
+    - `.covariance`: scales the 1x1 variance by `r^2` via exponent-safe 106-bit scaling (e.g. `4.0 m^2 -> 4e-6 km^2`; positive variance underflowing to `0.0` fails closed with `err_overflow`).
   - For absent observations/estimates, checks dimensional compatibility and preserves absence.
 - `fuse_scalar_estimates(a Estimate[f64], b Estimate[f64], fused_source provenance.Source, fused_model provenance.ModelRef, now provenance.SampleTime, policy ReadPolicy) !Estimate[f64]`
   - Enforces `policy`, freshness at `now` in the same clock domain for both `a` and `b`, dimensional compatibility (converting `b` into `a.unit()`), strictly positive scalar `std_dev` on both (`err_invalid_uncertainty` for `.interval`, multi-dim covariance, or zero variance), inverse-variance fusion via `uncertainty.fuse_scalar_gaussian`, and semilattice quality join via `quality.combine`.

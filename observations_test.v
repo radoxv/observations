@@ -740,3 +740,342 @@ fn test_countergreen_quantity_offset_and_sequence_preservation() ! {
 		assert_err(err, observations.err_unit_mismatch, .invalid_input)
 	}
 }
+
+fn test_hardening_extreme_unit_conversion_and_pair_fusion() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	mut src := provenance.new_source('sensor/ext-unit')!
+	defer {
+		src.destroy()
+	}
+	mut mdl := provenance.new_model('ext_mdl', '1.0', .weighted_fusion)!
+	defer {
+		mdl.destroy()
+	}
+	dim_len := units.unit_meter().dimension()
+
+	// Bug #5a: subnormal unit scale ratio (1e-162 / 1.5e161) must not lose ~26% precision on val
+	u_sub_src := units.new_unit(dim_len, 1e-162, 0.0)!
+	u_sub_dst := units.new_unit(dim_len, 1.5e161, 0.0)!
+	mut u_sub_std := uncertainty.from_std_dev(1e308)!
+	defer {
+		u_sub_std.destroy()
+	}
+	mut obs_sub := observations.new_observation_with_uncertainty[f64](1e308, src, t0, u_sub_src,
+		quality.valid(), u_sub_std)!
+	defer {
+		obs_sub.destroy()
+	}
+	mut obs_sub_conv := observations.convert_observation_f64(obs_sub, u_sub_dst)!
+	defer {
+		obs_sub_conv.destroy()
+	}
+	expected_sub := (1.0 / 1.5) * 1e-15
+	got_sub_v := obs_sub_conv.value() or { 0.0 }
+	assert math.abs(got_sub_v - expected_sub) / expected_sub < 1e-14
+	mut u_sub_out := obs_sub_conv.uncertainty_copy()!
+	got_sub_s := u_sub_out.std_dev()!
+	u_sub_out.destroy()
+	assert math.abs(got_sub_s - expected_sub) / expected_sub < 1e-14
+
+	// Bug #5b: extreme scale ratios (1e200 <-> 1e-200) must convert representable std_dev,
+	// exact zero std_dev, representable 1x1 covariance, and succeed in fuse_scalar_estimates.
+	u_big := units.new_unit(dim_len, 1e200, 0.0)!
+	u_small := units.new_unit(dim_len, 1e-200, 0.0)!
+	mut u_std_small := uncertainty.from_std_dev(1e-200)!
+	defer {
+		u_std_small.destroy()
+	}
+	mut u_std_big := uncertainty.from_std_dev(1e200)!
+	defer {
+		u_std_big.destroy()
+	}
+	mut est_big := observations.new_estimate[f64](1e-200, src, mdl, t0, u_big, quality.valid(),
+		u_std_small)!
+	defer {
+		est_big.destroy()
+	}
+	mut est_small := observations.new_estimate[f64](1e200, src, mdl, t0, u_small, quality.valid(),
+		u_std_big)!
+	defer {
+		est_small.destroy()
+	}
+	pol := observations.ReadPolicy{
+		max_age:   100 * time.millisecond
+		usability: .valid_only
+	}
+	mut fused_pair := observations.fuse_scalar_estimates(est_small, est_big, src, mdl, t0, pol)!
+	defer {
+		fused_pair.destroy()
+	}
+	assert math.abs((fused_pair.value() or { 0.0 }) - 1e200) / 1e200 < 1e-14
+	mut u_fp := fused_pair.uncertainty_copy()!
+	assert math.abs(u_fp.std_dev()! - (1e200 / math.sqrt(2.0))) / 1e200 < 1e-14
+	u_fp.destroy()
+
+	// Exact zero std_dev remains 0.0 across extreme scale ratios
+	mut u_zero := uncertainty.from_std_dev(0.0)!
+	defer {
+		u_zero.destroy()
+	}
+	mut obs_z := observations.new_observation_with_uncertainty[f64](0.0, src, t0, u_big,
+		quality.valid(), u_zero)!
+	defer {
+		obs_z.destroy()
+	}
+	mut obs_z_conv := observations.convert_observation_f64(obs_z, u_small)!
+	defer {
+		obs_z_conv.destroy()
+	}
+	mut u_z_out := obs_z_conv.uncertainty_copy()!
+	assert u_z_out.std_dev()! == 0.0
+	u_z_out.destroy()
+
+	// Representable 1x1 covariance across ratio > max_f64 (2^513 / 2^-513 = 2^1026 = +Inf):
+	// 2^-1050 * (2^1026)^2 = 2^1002 (exact) and round-trip back to 2^-1050.
+	u_c_src := units.new_unit(dim_len, math.ldexp(1.0, 513), 0.0)!
+	u_c_dst := units.new_unit(dim_len, math.ldexp(1.0, -513), 0.0)!
+	mut cov_tiny := uncertainty.new_isotropic_covariance(1, math.ldexp(1.0, -1050))!
+	defer {
+		cov_tiny.destroy()
+	}
+	mut u_cov_tiny := uncertainty.from_covariance(cov_tiny)!
+	defer {
+		u_cov_tiny.destroy()
+	}
+	mut obs_cov := observations.new_observation_with_uncertainty[f64](0.0, src, t0, u_c_src,
+		quality.valid(), u_cov_tiny)!
+	defer {
+		obs_cov.destroy()
+	}
+	mut obs_cov_conv := observations.convert_observation_f64(obs_cov, u_c_dst)!
+	defer {
+		obs_cov_conv.destroy()
+	}
+	mut u_cc := obs_cov_conv.uncertainty_copy()!
+	got_var := u_cc.variance()!
+	u_cc.destroy()
+	assert got_var == math.ldexp(1.0, 1002)
+
+	mut obs_cov_rt := observations.convert_observation_f64(obs_cov_conv, u_c_src)!
+	defer {
+		obs_cov_rt.destroy()
+	}
+	mut u_rt := obs_cov_rt.uncertainty_copy()!
+	rt_var := u_rt.variance()!
+	u_rt.destroy()
+	assert rt_var == math.ldexp(1.0, -1050)
+
+	// Bug #5c: strictly positive std_dev underflowing to 0.0 must fail closed with err_overflow
+	mut obs_uf := observations.new_observation_with_uncertainty[f64](1.0, src, t0, u_small,
+		quality.valid(), u_std_small)!
+	defer {
+		obs_uf.destroy()
+	}
+	if mut bad_uf := observations.convert_observation_f64(obs_uf, units.unit_meter()) {
+		bad_uf.destroy()
+		assert false
+	} else {
+		assert_err(err, observations.err_overflow, .invalid_input)
+	}
+}
+
+fn test_hardening_round2_directed_interval_affine_cancellation_and_subnormal_unit_conv() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	mut src := provenance.new_source('sensor/r2-unit')!
+	defer {
+		src.destroy()
+	}
+	mut mdl := provenance.new_model('r2_mdl', '1.0', .weighted_fusion)!
+	defer {
+		mdl.destroy()
+	}
+	dim_len := units.unit_meter().dimension()
+
+	// Adv #4 / Rev M2: converted intervals MUST outward-enclose exact converted endpoints.
+	u1 := units.new_unit(dim_len, 1.0, 0.0)!
+	u3 := units.new_unit(dim_len, 3.0, 0.0)!
+	mut u_iv1 := uncertainty.from_interval(uncertainty.new_interval(1.0, 1.0)!)!
+	defer {
+		u_iv1.destroy()
+	}
+	mut obs_iv1 := observations.new_observation_with_uncertainty[f64](1.0, src, t0, u1,
+		quality.valid(), u_iv1)!
+	defer {
+		obs_iv1.destroy()
+	}
+	mut obs_iv1_c := observations.convert_observation_f64(obs_iv1, u3)!
+	defer {
+		obs_iv1_c.destroy()
+	}
+	mut u_iv1_out := obs_iv1_c.uncertainty_copy()!
+	iv1_out := u_iv1_out.interval()!
+	u_iv1_out.destroy()
+	// Exact 1/3 lies strictly between 0x1.5555555555555p-2 and nextafter(..., +Inf)
+	third_lo := 1.0 / 3.0
+	third_hi := math.nextafter(third_lo, math.inf(1))
+	assert iv1_out.lower() == third_lo
+	assert iv1_out.upper() == third_hi
+
+	// Adv #5a: affine cancellation val = src.scale = 1 + eps, target.offset = 1 + 2*eps -> exact eps^2 = 2^-104
+	eps := math.ldexp(1.0, -52)
+	u_af_src := units.new_unit(dim_len, 1.0 + eps, 0.0)!
+	u_af_dst := units.new_unit(dim_len, 1.0, 1.0 + 2.0 * eps)!
+	mut obs_af := observations.new_observation[f64](1.0 + eps, src, t0, u_af_src, quality.valid())!
+	defer {
+		obs_af.destroy()
+	}
+	mut obs_af_c := observations.convert_observation_f64(obs_af, u_af_dst)!
+	defer {
+		obs_af_c.destroy()
+	}
+	assert (obs_af_c.value() or { 0.0 }) == math.ldexp(1.0, -104)
+
+	// Adv #5b: avoidable offset subtraction overflow: (0 + max_f64 - (-max_f64)) / max_f64 == 2.0
+	u_off_src := units.new_unit(dim_len, 1.0, math.max_f64)!
+	u_off_dst := units.new_unit(dim_len, math.max_f64, -math.max_f64)!
+	mut obs_off := observations.new_observation[f64](0.0, src, t0, u_off_src, quality.valid())!
+	defer {
+		obs_off.destroy()
+	}
+	mut obs_off_c := observations.convert_observation_f64(obs_off, u_off_dst)!
+	defer {
+		obs_off_c.destroy()
+	}
+	assert (obs_off_c.value() or { 0.0 }) == 2.0
+
+	// Adv #10: single-rounded std_dev conversion preserves exact min_sub
+	min_sub := math.f64_from_bits(u64(1))
+	u_m10_src := units.new_unit(dim_len, (1.0 + eps) * math.ldexp(1.0, -538), 0.0)!
+	u_m10_dst := units.new_unit(dim_len, 1.0 + 2.0 * eps, 0.0)!
+	mut u_std_m10 := uncertainty.from_std_dev((1.0 + eps) * math.ldexp(1.0, -537))!
+	defer {
+		u_std_m10.destroy()
+	}
+	mut obs_m10 := observations.new_observation_with_uncertainty[f64](0.0, src, t0, u_m10_src,
+		quality.valid(), u_std_m10)!
+	defer {
+		obs_m10.destroy()
+	}
+	mut obs_m10_c := observations.convert_observation_f64(obs_m10, u_m10_dst)!
+	defer {
+		obs_m10_c.destroy()
+	}
+	mut u_m10_out := obs_m10_c.uncertainty_copy()!
+	assert u_m10_out.std_dev()! == min_sub
+	u_m10_out.destroy()
+
+	// Rev L3: fuse_scalar_estimates agrees with batch fusion on 1x1 covariance whose variance*r^2 underflows
+	// while std*r = 1e-180 is normal!
+	u_e80 := units.new_unit(dim_len, 1e-80, 0.0)!
+	mut cov_1e200 := uncertainty.new_isotropic_covariance(1, 1e-200)!
+	defer {
+		cov_1e200.destroy()
+	}
+	mut u_c1 := uncertainty.from_covariance(cov_1e200)!
+	defer {
+		u_c1.destroy()
+	}
+	mut u_s180 := uncertainty.from_std_dev(1e-180)!
+	defer {
+		u_s180.destroy()
+	}
+	mut est_m := observations.new_estimate[f64](0.0, src, mdl, t0, units.unit_meter(),
+		quality.valid(), u_s180)!
+	defer {
+		est_m.destroy()
+	}
+	mut est_e80 := observations.new_estimate[f64](0.0, src, mdl, t0, u_e80, quality.valid(),
+		u_c1)!
+	defer {
+		est_e80.destroy()
+	}
+	pol := observations.ReadPolicy{
+		max_age:   100 * time.millisecond
+		usability: .valid_only
+	}
+	mut fused_l3 := observations.fuse_scalar_estimates(est_m, est_e80, src, mdl, t0, pol)!
+	defer {
+		fused_l3.destroy()
+	}
+	mut u_l3 := fused_l3.uncertainty_copy()!
+	exp_l3 := 1e-180 / math.sqrt(2.0)
+	assert math.abs(u_l3.std_dev()! - exp_l3) / exp_l3 < 1e-14
+	u_l3.destroy()
+
+	// Adv-R2 #7: exact 0.5-ULP covariance scaling preserves min_sub on cubic tie above u/2
+	u_c7_src := units.new_unit(dim_len, (1.0 + eps) * math.ldexp(1.0, -537), 0.0)!
+	u_c7_dst := units.new_unit(dim_len, 1.0 + 3.0 * eps, 0.0)!
+	mut cov_c7 := uncertainty.new_isotropic_covariance(1, (1.0 + 4.0 * eps) * 0.5)!
+	defer {
+		cov_c7.destroy()
+	}
+	mut u_c7 := uncertainty.from_covariance(cov_c7)!
+	defer {
+		u_c7.destroy()
+	}
+	mut obs_c7 := observations.new_observation_with_uncertainty[f64](0.0, src, t0, u_c7_src,
+		quality.valid(), u_c7)!
+	defer {
+		obs_c7.destroy()
+	}
+	mut obs_c7_c := observations.convert_observation_f64(obs_c7, u_c7_dst)!
+	defer {
+		obs_c7_c.destroy()
+	}
+	mut u_c7_out := obs_c7_c.uncertainty_copy()!
+	assert u_c7_out.variance()! == min_sub
+	u_c7_out.destroy()
+
+	// Adv-R2 #10: exact 0.5-ULP nearest rounding on deep-tail offset and 3*(1/5) -> exact 0.6
+	u_t10_src := units.new_unit(dim_len, 1.0, math.ldexp(1.0, -53))!
+	u_t10_dst := units.new_unit(dim_len, 1.0, -math.ldexp(1.0, -200))!
+	mut obs_t10 := observations.new_observation[f64](1.0, src, t0, u_t10_src, quality.valid())!
+	defer {
+		obs_t10.destroy()
+	}
+	mut obs_t10_c := observations.convert_observation_f64(obs_t10, u_t10_dst)!
+	defer {
+		obs_t10_c.destroy()
+	}
+	assert (obs_t10_c.value() or { 0.0 }) == math.nextafter(1.0, math.inf(1))
+
+	u5 := units.new_unit(dim_len, 5.0, 0.0)!
+	mut u_s3 := uncertainty.from_std_dev(3.0)!
+	defer {
+		u_s3.destroy()
+	}
+	mut obs_s3 := observations.new_observation_with_uncertainty[f64](3.0, src, t0, u1,
+		quality.valid(), u_s3)!
+	defer {
+		obs_s3.destroy()
+	}
+	mut obs_s3_c := observations.convert_observation_f64(obs_s3, u5)!
+	defer {
+		obs_s3_c.destroy()
+	}
+	mut u_s3_out := obs_s3_c.uncertainty_copy()!
+	assert u_s3_out.std_dev()! == 0.6
+	u_s3_out.destroy()
+
+	// Adv-R4 #6: overflow midpoint certification (max_f64 + 2^970 - 1 rounds to finite max_f64)
+	u_ov_src := units.new_unit(dim_len, 1.0, math.ldexp(1.0, 970))!
+	u_ov_dst := units.new_unit(dim_len, 1.0, 1.0)!
+	mut obs_ov := observations.new_observation[f64](math.max_f64, src, t0, u_ov_src,
+		quality.valid())!
+	defer {
+		obs_ov.destroy()
+	}
+	mut obs_ov_c := observations.convert_observation_f64(obs_ov, u_ov_dst)!
+	defer {
+		obs_ov_c.destroy()
+	}
+	assert (obs_ov_c.value() or { 0.0 }) == math.max_f64
+}

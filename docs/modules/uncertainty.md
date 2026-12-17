@@ -27,7 +27,7 @@ fusion.
 | `err_dimension_mismatch` | `200309` | `invalid_input` | Slice length mismatch (`row_major`, `residual`, `jacobian`, `dst`, `mean_a`/`mean_b`) or mismatched matrix dimensions in `add`/`combine_independent`/`fuse_*` |
 | `err_kind_mismatch` | `200310` | `invalid_input` | `std_dev`/`variance`/`interval`/`covariance_copy`/`to_covariance`/`variance_at`/`combine_independent` on incompatible `UncertaintyKind` (or multi-dim covariance for 1D `std_dev`/`variance`) |
 | `err_uninitialized` | `200311` | `invalid_input` | Operations on invalid/zero-value `Interval`, `Covariance`, or `Uncertainty` |
-| `err_overflow` | `200312` | `invalid_input` | Finite arithmetic overflow (`width`, `add`, `sub`, `scale`, `scale_linear`, `propagate_linear`, `fuse_*` intermediate overflow) |
+| `err_overflow` | `200312` | `invalid_input` | Finite arithmetic overflow, positive `std_dev`/covariance diagonal underflowing to `0.0`, or covariance `add`/`scale_linear` violating PSD under rounding/subnormal underflow (`width`, `add`, `sub`, `scale`, `scale_linear`, `propagate_linear`, `fuse_*`) |
 | `err_invalid_tolerance` | `200313` | `invalid_input` | `CovarianceConfig.validate`, `is_positive_definite` (non-finite or `< 0.0` tolerance) |
 | `err_zero_variance` | `200314` | `invalid_input` | `fuse_scalar_gaussian` (`std_a == 0.0` or `std_b == 0.0`) |
 
@@ -50,10 +50,10 @@ relative error margin), so affine unit conversion shifts both endpoints.
 - Queries & Operations:
   - `is_valid() bool`, `dim() int`, `at(row int, col int) !f64`, `variance_at(i int) !f64`, `std_dev_at(i int) !f64`, `trace() !f64`, `copy_into(mut dst []f64) !int`
   - `is_positive_definite(tol f64) !bool`
-  - `add(other Covariance) !Covariance` — independent sum `Sigma_a + Sigma_b`
-  - `scale_linear(factor f64) !Covariance` — state scaling `factor * x` -> `factor^2 * Sigma`
+  - `add(other Covariance) !Covariance` — independent sum `Sigma_a + Sigma_b`; propagates `psd_tol` additively (saturating on metadata overflow, `0.0` for 1x1), re-validates PSD on `dim > 1` (applying conservative upward diagonal rounding of at most `0.5*n*eps` relative on normal-range correlated rows only; correlated subnormal PSD violations fail closed with `err_overflow`)
+  - `scale_linear(factor f64) !Covariance` — state scaling `factor * x` -> `factor^2 * Sigma` via exact 159-bit triple products; rejects positive diagonal underflowing to `0.0` with `err_overflow`, scales `psd_tol` proportionally (`0.0` for 1x1), re-validates PSD on `dim > 1` (conservative upward diagonal rounding of at most `0.5*n*eps` relative on normal-range correlated rows only; correlated subnormal PSD violations fail closed with `err_overflow`)
   - `propagate_linear(jacobian []f64, out_dim int, cfg CovarianceConfig) !Covariance` — computes `J * Sigma * J^T` for `out_dim x dim` row-major Jacobian `J`
-  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — Cholesky solve `L y = r` (with cancellation-aware singularity detection), returning `||y||_2^2` via `kernels.numeric.dot_compensated` and `||y||_2` via `kernels.numeric.norm_l2`; rejects singular/non-PD matrices with `err_singular_covariance`
+  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — Cholesky solve `L y = r` (with cancellation-aware singularity detection and automatic 106-bit exponent-separated Shewchuk/DD forward-solve fallback on underflow/subnormals), returning `||y||_2^2` via `kernels.numeric.dot_compensated` and `||y||_2` via `kernels.numeric.norm_l2`; rejects singular/non-PD matrices with `err_singular_covariance`
   - `clone() Covariance`, `destroy()` (idempotent)
 
 ## `Uncertainty` (Tagged Union, Single-Owner Heap Type)
@@ -61,7 +61,7 @@ relative error margin), so affine unit conversion shifts both endpoints.
 - **`UncertaintyKind`**: `.unset`, `.scalar_std_dev`, `.interval`, `.covariance`
 - Constructors: `from_std_dev(sigma f64) !Uncertainty`, `from_variance(variance f64) !Uncertainty`, `from_interval(iv Interval) !Uncertainty`, `from_covariance(cov Covariance) !Uncertainty` (clones `cov`)
 - Queries: `is_valid() bool`, `kind() UncertaintyKind`, `dim() int`, `std_dev() !f64` (`.scalar_std_dev` or 1x1 `.covariance`), `variance() !f64`, `interval() !Interval`, `covariance_copy() !Covariance`, `to_covariance() !Covariance` (`.covariance` or 1x1 from `.scalar_std_dev`), `variance_at(i int) !f64`
-- Operations: `scale_linear(factor f64) !Uncertainty`, `combine_independent(other Uncertainty) !Uncertainty` (`hypot` for scalar std_dev, Minkowski `add` for interval, matrix `add` for covariance)
+- Operations: `scale_linear(factor f64) !Uncertainty` (rejects positive `.scalar_std_dev` or covariance diagonal underflowing to `0.0` with `err_overflow`), `combine_independent(other Uncertainty) !Uncertainty` (`hypot` for scalar std_dev, Minkowski `add` for interval, matrix `add` for covariance)
 - Lifecycle: `clone() Uncertainty`, `destroy()` (idempotent)
 
 ## Independent Gaussian Fusion
@@ -77,12 +77,12 @@ relative error margin), so affine unit conversion shifts both endpoints.
 ## `CholeskyFactor` & `O(d^2)` Rank-1 Update / Downdate
 
 - **`CholeskyFactor`** (single-owner heap container storing lower-triangular positive-definite `L` with `L * L^T = P`, `L[i,i] > 0`, `L[i,j] == 0` for `j > i`; preserves immutable `Covariance` semantics; call `destroy()` idempotently under `-gc none`):
-  - `cholesky_from_covariance(cov Covariance) !CholeskyFactor` — strict positive-definite Cholesky factorization enforcing `chol_cancel_eps` (`err_singular_covariance` on PSD-singular matrices).
+  - `cholesky_from_covariance(cov Covariance) !CholeskyFactor` — strict positive-definite Cholesky factorization enforcing `chol_cancel_eps` with automatic 106-bit Double-Double and exact strict-PD verification (`err_singular_covariance` on PSD-singular or ghost-pivot matrices).
   - `is_valid() bool`, `dim() int`, `at(row int, col int) !f64`, `copy_into(mut dst []f64) !int`
   - `to_covariance(cfg CovarianceConfig) !Covariance` — reconstructs `L * L^T` via compensated summation and validates under `cfg`.
-  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — `O(d^2)` forward solve without refactorizing.
+  - `mahalanobis_sq(residual []f64) !f64`, `mahalanobis(residual []f64) !f64` — `O(d^2)` fast forward solve with Higham componentwise forward-error monitoring and automatic 106-bit Double-Double / exact rational `PsdBigInt` fallback on ill-conditioned systems without refactorizing.
   - `cholesky_rank1_update(factor CholeskyFactor, alpha f64, v []f64) !CholeskyFactor` — immutable `O(d^2)` orthogonal Givens update computing `L' L'^T = L L^T + alpha * v v^T` (`alpha >= 0`), enforcing the same `chol_cancel_eps` strict-PD factor invariant as `cholesky_from_covariance`.
-  - `cholesky_rank1_downdate(factor CholeskyFactor, alpha f64, v []f64) !CholeskyFactor` — immutable `O(d^2)` typical (`O(d^3)` 106-bit Double-Double fallback on near-singular row cancellation) orthogonal LINPACK `dchdd` downdate computing `L' L'^T = L L^T - alpha * v v^T` (`alpha >= 0`), solving `L q = v` with automatic 106-bit Double-Double upgrade on ill-conditioned/near-boundary inputs (`O(eps / (1 - ||p||^2))` conditioning) and cleanly separating non-PSD (`err_not_psd`), PSD-singular/cancellation (`err_singular_covariance`), non-finite (`err_nan_or_inf`), negative `alpha` (`err_negative_uncertainty`), and overflow (`err_overflow`).
+  - `cholesky_rank1_downdate(factor CholeskyFactor, alpha f64, v []f64) !CholeskyFactor` — immutable `O(d^2)` typical (`O(d^3)` 106-bit Double-Double and exact arbitrary-precision rational `PsdBigInt` fallback when Higham forward-error bounds or expansion capacity straddle `0` or `chol_cancel_eps`) orthogonal LINPACK `dchdd` downdate computing `L' L'^T = L L^T - alpha * v v^T` (`alpha >= 0`), cleanly separating non-PSD (`err_not_psd`), PSD-singular/cancellation (`err_singular_covariance`), non-finite (`err_nan_or_inf`), negative `alpha` (`err_negative_uncertainty`), and overflow (`err_overflow`).
   - `rank1_update_in_place(alpha f64, v []f64) !`, `rank1_downdate_in_place(alpha f64, v []f64) !` — error-atomic scratch-buffered in-place updates (zero partial mutation on rejection).
   - `clone() CholeskyFactor`, `destroy()` (idempotent).
 

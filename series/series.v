@@ -515,6 +515,298 @@ fn usable_f64_at(win &Window[f64], index int, now provenance.SampleTime, policy 
 	}
 }
 
+struct SeriesTerm {
+	m   f64
+	exp int
+}
+
+struct SeriesDD {
+	hi  f64
+	lo  f64
+	exp int
+}
+
+const series_max_exp_buf = 64
+const series_compress_trigger = 52
+
+@[inline]
+fn series_term_from_scaled(val f64, exp int) SeriesTerm {
+	if val == 0.0 {
+		return SeriesTerm{}
+	}
+	m, e := math.frexp(val)
+	return SeriesTerm{
+		m:   m
+		exp: exp + e
+	}
+}
+
+@[inline]
+fn series_term_two_sum(a SeriesTerm, b SeriesTerm) (SeriesTerm, SeriesTerm) {
+	if a.m == 0.0 {
+		return b, SeriesTerm{}
+	}
+	if b.m == 0.0 {
+		return a, SeriesTerm{}
+	}
+	x := if a.exp >= b.exp { a } else { b }
+	y := if a.exp >= b.exp { b } else { a }
+	diff := x.exp - y.exp
+	if diff >= 55 {
+		return x, y
+	}
+	ym := math.ldexp(y.m, -diff)
+	s := x.m + ym
+	ax := if x.m < 0.0 { -x.m } else { x.m }
+	ay := if ym < 0.0 { -ym } else { ym }
+	err := if ax >= ay { ym - (s - x.m) } else { x.m - (s - ym) }
+	hi := if s == 0.0 { SeriesTerm{} } else { series_term_from_scaled(s, x.exp) }
+	lo := if err == 0.0 { SeriesTerm{} } else { series_term_from_scaled(err, x.exp) }
+	if hi.m == 0.0 {
+		return lo, SeriesTerm{}
+	}
+	return hi, lo
+}
+
+@[inline]
+fn series_dd_norm(hi f64, lo f64, exp int) SeriesDD {
+	if hi == 0.0 && lo == 0.0 {
+		return SeriesDD{}
+	}
+	s := hi + lo
+	if s == 0.0 {
+		return SeriesDD{}
+	}
+	ah := if hi < 0.0 { -hi } else { hi }
+	al := if lo < 0.0 { -lo } else { lo }
+	e := if ah >= al { lo - (s - hi) } else { hi - (s - lo) }
+	mh, sh := math.frexp(s)
+	ml := math.ldexp(e, -sh)
+	return SeriesDD{
+		hi:  mh
+		lo:  ml
+		exp: exp + sh
+	}
+}
+
+@[inline]
+fn series_dd_from_f64(x f64) SeriesDD {
+	if x == 0.0 {
+		return SeriesDD{}
+	}
+	m, e := math.frexp(x)
+	return SeriesDD{
+		hi:  m
+		lo:  0.0
+		exp: e
+	}
+}
+
+@[inline]
+fn series_dd_neg(a SeriesDD) SeriesDD {
+	return SeriesDD{
+		hi:  -a.hi
+		lo:  -a.lo
+		exp: a.exp
+	}
+}
+
+@[inline]
+fn series_two_sum(a f64, b f64) (f64, f64) {
+	s := a + b
+	v := s - a
+	e := (a - (s - v)) + (b - v)
+	return s, e
+}
+
+@[inline]
+fn series_dd_add(a SeriesDD, b SeriesDD) SeriesDD {
+	if a.hi == 0.0 {
+		return b
+	}
+	if b.hi == 0.0 {
+		return a
+	}
+	x := if a.exp >= b.exp { a } else { b }
+	y := if a.exp >= b.exp { b } else { a }
+	diff := x.exp - y.exp
+	if diff > 110 {
+		return x
+	}
+	yh := math.ldexp(y.hi, -diff)
+	yl := math.ldexp(y.lo, -diff)
+	s1, s2 := series_two_sum(x.hi, yh)
+	t1, t2 := series_two_sum(x.lo, yl)
+	v1, v2 := series_two_sum(s1, s2 + t1)
+	r_hi, r_lo := series_two_sum(v1, v2 + t2)
+	return series_dd_norm(r_hi, r_lo, x.exp)
+}
+
+@[inline]
+fn series_dd_mul(a SeriesDD, b SeriesDD) SeriesDD {
+	if a.hi == 0.0 || b.hi == 0.0 {
+		return SeriesDD{}
+	}
+	ph := a.hi * b.hi
+	pl := math.fma(a.hi, b.hi, -ph)
+	return series_dd_norm(ph, pl + a.hi * b.lo + a.lo * b.hi, a.exp + b.exp)
+}
+
+@[inline]
+fn series_dd_div(a SeriesDD, b SeriesDD) SeriesDD {
+	if a.hi == 0.0 {
+		return SeriesDD{}
+	}
+	q1 := a.hi / b.hi
+	ph := q1 * b.hi
+	pl := math.fma(q1, b.hi, -ph)
+	r1 := a.hi - ph
+	r2 := (a.lo - pl) - q1 * b.lo
+	q2 := (r1 + r2) / b.hi
+	return series_dd_norm(q1, q2, a.exp - b.exp)
+}
+
+@[inline]
+fn series_dd_sqrt(a SeriesDD) SeriesDD {
+	if a.hi <= 0.0 {
+		return SeriesDD{}
+	}
+	mut m_hi := a.hi
+	mut m_lo := a.lo
+	mut e := a.exp
+	if (e & 1) != 0 {
+		m_hi *= 2.0
+		m_lo *= 2.0
+		e--
+	}
+	x := math.sqrt(m_hi)
+	ph := x * x
+	pl := math.fma(x, x, -ph)
+	r_hi, r_lo := series_two_sum(m_hi - ph, m_lo - pl)
+	dx := (r_hi + r_lo) / (2.0 * x)
+	return series_dd_norm(x, dx, e / 2)
+}
+
+fn series_dd_to_f64_exact(a SeriesDD) f64 {
+	if a.hi == 0.0 {
+		return 0.0
+	}
+	if a.exp >= -1021 {
+		return math.ldexp(a.hi + a.lo, a.exp)
+	}
+	if a.exp < -1074 {
+		return 0.0
+	}
+	shift := a.exp + 1074
+	sign := if a.hi < 0.0 { -1.0 } else { 1.0 }
+	sh := math.ldexp(if a.hi < 0.0 { -a.hi } else { a.hi }, shift)
+	sl := math.ldexp(if a.hi < 0.0 { -a.lo } else { a.lo }, shift)
+	mut whole := math.floor(sh)
+	mut frac := sh - whole
+	if frac == 0.0 && sl < 0.0 {
+		whole -= 1.0
+		frac = 1.0
+	}
+	mut inc := false
+	if frac > 0.5 {
+		inc = true
+	} else if frac == 0.5 {
+		if sl > 0.0 {
+			inc = true
+		} else if sl == 0.0 && (whole * 0.5 != math.floor(whole * 0.5)) {
+			inc = true
+		}
+	}
+	if inc {
+		whole += 1.0
+	}
+	if whole == 0.0 {
+		return 0.0
+	}
+	return sign * math.ldexp(whole, -1074)
+}
+
+@[inline]
+fn series_prod_terms(a f64, b f64, extra_exp int) (SeriesTerm, SeriesTerm) {
+	if a == 0.0 || b == 0.0 {
+		return SeriesTerm{}, SeriesTerm{}
+	}
+	ma, ea := math.frexp(a)
+	mb, eb := math.frexp(b)
+	p := ma * mb
+	e := math.fma(ma, mb, -p)
+	exp := ea + eb + extra_exp
+	return series_term_from_scaled(p, exp), series_term_from_scaled(e, exp)
+}
+
+// Exact sign of 2*sum(base[0..base_n)) - (r + adj)*count_f using a local stack expansion.
+fn series_sum_midpoint_sign(base [series_max_exp_buf]SeriesTerm, base_n int, r f64, adj f64, count_f f64) int {
+	mut buf := [series_max_exp_buf]SeriesTerm{}
+	mut n := base_n
+	for i := 0; i < base_n; i++ {
+		buf[i] = SeriesTerm{
+			m:   base[i].m
+			exp: base[i].exp + 1
+		}
+	}
+	r_hi, r_lo := series_prod_terms(-r, count_f, 0)
+	a_hi, a_lo := series_prod_terms(-adj, count_f, 0)
+	adds := [r_lo, r_hi, a_lo, a_hi]!
+	for t in adds {
+		if t.m == 0.0 {
+			continue
+		}
+		mut q := t
+		mut out := 0
+		for k := 0; k < n; k++ {
+			hi, lo := series_term_two_sum(q, buf[k])
+			if lo.m != 0.0 {
+				buf[out] = lo
+				out++
+			}
+			q = hi
+		}
+		if q.m != 0.0 {
+			buf[out] = q
+			out++
+		}
+		n = out
+	}
+	if n > 1 {
+		mut cq := buf[n - 1]
+		mut bottom := n - 1
+		for k := n - 2; k >= 0; k-- {
+			hi, lo := series_term_two_sum(cq, buf[k])
+			if lo.m != 0.0 {
+				buf[bottom] = hi
+				bottom--
+				cq = lo
+			} else {
+				cq = hi
+			}
+		}
+		buf[bottom] = cq
+		mut top_idx := 0
+		for k := bottom + 1; k < n; k++ {
+			hi, lo := series_term_two_sum(buf[k], cq)
+			if lo.m != 0.0 {
+				buf[top_idx] = lo
+				top_idx++
+			}
+			cq = hi
+		}
+		if cq.m != 0.0 {
+			buf[top_idx] = cq
+			top_idx++
+		}
+		n = top_idx
+	}
+	if n == 0 {
+		return 0
+	}
+	return if buf[n - 1].m > 0.0 { 1 } else { -1 }
+}
+
 fn map_new_estimate_err(err IError) IError {
 	c := errors.code_of(err)
 	errors.destroy_error(err)
@@ -524,8 +816,11 @@ fn map_new_estimate_err(err IError) IError {
 	return errors.new_literal(err_invalid_config, .invalid_input, 'failed to construct estimate')
 }
 
-// estimate_mean_f64 reduces fresh usable samples in win into an Estimate[f64] using
-// centered/scaled kernels.stats.Moments (Welford online mean/variance) and semilattice quality join.
+// estimate_mean_f64 reduces fresh usable samples in win into an Estimate[f64] using an
+// exact stack-allocated Shewchuk expansion for the sample mean (0.5-ULP rounded, immune
+// to catastrophic cancellation across +/-max_f64), centered/scaled kernels.stats.Moments
+// with a 106-bit exponent-separated variance fallback for sample_std_dev/standard_error,
+// and semilattice quality join.
 // Freshness monotonicity: the returned Estimate's SampleTime is the oldest contributing
 // usable sample's SampleTime, never rejuvenating near-expired data.
 pub fn estimate_mean_f64(win &Window[f64], source provenance.Source, model provenance.ModelRef, now provenance.SampleTime, cfg ReductionConfig) !observations.Estimate[f64] {
@@ -559,6 +854,8 @@ pub fn estimate_mean_f64(win &Window[f64], source provenance.Source, model prove
 	mut max_val := 0.0
 	mut shift_overflow := false
 	mut max_abs_shift := 0.0
+	mut sum_buf := [series_max_exp_buf]SeriesTerm{}
+	mut sum_n := 0
 
 	for i := 0; i < win.count; i++ {
 		s := usable_f64_at(win, i, now, cfg.read)!
@@ -586,6 +883,53 @@ pub fn estimate_mean_f64(win &Window[f64], source provenance.Source, model prove
 		} else if math.abs(diff) > max_abs_shift {
 			max_abs_shift = math.abs(diff)
 		}
+		st_term := series_term_from_scaled(s.val, 0)
+		if st_term.m != 0.0 {
+			mut q := st_term
+			mut out := 0
+			for k := 0; k < sum_n; k++ {
+				hi, lo := series_term_two_sum(q, sum_buf[k])
+				if lo.m != 0.0 {
+					sum_buf[out] = lo
+					out++
+				}
+				q = hi
+			}
+			if q.m != 0.0 {
+				sum_buf[out] = q
+				out++
+			}
+			sum_n = out
+			if sum_n >= series_compress_trigger {
+				mut cq := sum_buf[sum_n - 1]
+				mut bottom := sum_n - 1
+				for k := sum_n - 2; k >= 0; k-- {
+					hi, lo := series_term_two_sum(cq, sum_buf[k])
+					if lo.m != 0.0 {
+						sum_buf[bottom] = hi
+						bottom--
+						cq = lo
+					} else {
+						cq = hi
+					}
+				}
+				sum_buf[bottom] = cq
+				mut top_idx := 0
+				for k := bottom + 1; k < sum_n; k++ {
+					hi, lo := series_term_two_sum(sum_buf[k], cq)
+					if lo.m != 0.0 {
+						sum_buf[top_idx] = lo
+						top_idx++
+					}
+					cq = hi
+				}
+				if cq.m != 0.0 {
+					sum_buf[top_idx] = cq
+					top_idx++
+				}
+				sum_n = top_idx
+			}
+		}
 		combined_qual = quality.combine(combined_qual, s.qual) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_invalid_observation, .invalid_input, 'failed to combine sample quality')
@@ -608,42 +952,81 @@ pub fn estimate_mean_f64(win &Window[f64], source provenance.Source, model prove
 		return errors.new_literal(err_insufficient_samples, .invalid_input, 'insufficient usable samples for reduction')
 	}
 
-	mut mean := 0.0
-	mut scale := 1.0
-	mut moments := stats.new_moments(.reject) or {
-		errors.destroy_error(err)
-		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize moments')
+	if sum_n > 1 {
+		mut cq := sum_buf[sum_n - 1]
+		mut bottom := sum_n - 1
+		for k := sum_n - 2; k >= 0; k-- {
+			hi, lo := series_term_two_sum(cq, sum_buf[k])
+			if lo.m != 0.0 {
+				sum_buf[bottom] = hi
+				bottom--
+				cq = lo
+			} else {
+				cq = hi
+			}
+		}
+		sum_buf[bottom] = cq
+		mut top_idx := 0
+		for k := bottom + 1; k < sum_n; k++ {
+			hi, lo := series_term_two_sum(sum_buf[k], cq)
+			if lo.m != 0.0 {
+				sum_buf[top_idx] = lo
+				top_idx++
+			}
+			cq = hi
+		}
+		if cq.m != 0.0 {
+			sum_buf[top_idx] = cq
+			top_idx++
+		}
+		sum_n = top_idx
 	}
-	if !shift_overflow {
-		if max_abs_shift > 1e100 || (max_abs_shift > 0.0 && max_abs_shift < 1e-100) {
-			scale = max_abs_shift
+	mut sum_dd := SeriesDD{}
+	if sum_n >= 1 {
+		top := sum_buf[sum_n - 1]
+		sum_dd = SeriesDD{
+			hi:  top.m
+			lo:  0.0
+			exp: top.exp
 		}
-		for i := 0; i < win.count; i++ {
-			s := usable_f64_at(win, i, now, cfg.read)!
-			if !s.ok {
-				continue
-			}
-			moments.add((s.val - x0) / scale) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_overflow, .invalid_input, 'moments add overflow or non-finite value')
-			}
+		if sum_n >= 2 {
+			sec := sum_buf[sum_n - 2]
+			sum_dd = series_dd_add(sum_dd, SeriesDD{
+				hi:  sec.m
+				lo:  0.0
+				exp: sec.exp
+			})
 		}
-		mean_shift := moments.mean() or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_overflow, .invalid_input, 'moments mean overflow')
-		}
-		mean = x0 + mean_shift * scale
-	} else {
-		for i := 0; i < win.count; i++ {
-			s := usable_f64_at(win, i, now, cfg.read)!
-			if !s.ok {
-				continue
-			}
-			mean += s.val / f64(usable_count)
+		if sum_n >= 3 {
+			trd := sum_buf[sum_n - 3]
+			sum_dd = series_dd_add(sum_dd, SeriesDD{
+				hi:  trd.m
+				lo:  0.0
+				exp: trd.exp
+			})
 		}
 	}
+	count_f := f64(usable_count)
+	mean_dd := series_dd_div(sum_dd, series_dd_from_f64(count_f))
+	mut mean := series_dd_to_f64_exact(mean_dd)
 	if !math.is_finite(mean) {
 		return errors.new_literal(err_overflow, .invalid_input, 'non-finite mean')
+	}
+	// Certify 0.5-ULP nearest-even rounding against the full exact sum_buf (preserving tails > 110 bits below top).
+	if sum_n > 0 {
+		m_norm := if mean == 0.0 { 0.0 } else { mean }
+		s0 := series_sum_midpoint_sign(sum_buf, sum_n, m_norm, m_norm, count_f)
+		if s0 != 0 {
+			adj := math.nextafter(m_norm, if s0 > 0 { math.inf(1) } else { math.inf(-1) })
+			if math.is_finite(adj) {
+				sm := series_sum_midpoint_sign(sum_buf, sum_n, m_norm, adj, count_f)
+				is_odd := (math.f64_bits(m_norm) & u64(1)) == 1
+				if (s0 > 0 && (sm > 0 || (sm == 0 && is_odd)))
+					|| (s0 < 0 && (sm < 0 || (sm == 0 && is_odd))) {
+					mean = adj
+				}
+			}
+		}
 	}
 
 	mut unc := uncertainty.Uncertainty{}
@@ -657,26 +1040,13 @@ pub fn estimate_mean_f64(win &Window[f64], source provenance.Source, model prove
 			return errors.new_literal(err_overflow, .invalid_input, 'invalid interval uncertainty')
 		}
 	} else if cfg.uncertainty_mode == .sample_std_dev || cfg.uncertainty_mode == .standard_error {
-		mut sd := 0.0
+		mut sigma := 0.0
 		if !shift_overflow {
-			sd_scaled := moments.std_dev(1) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_overflow, .invalid_input, 'moments std_dev overflow')
+			mut scale := 1.0
+			if max_abs_shift > 1e100 || (max_abs_shift > 0.0 && max_abs_shift < 1e-100) {
+				scale = max_abs_shift
 			}
-			sd = sd_scaled * scale
-		} else {
-			mut half_scale := 0.0
-			for i := 0; i < win.count; i++ {
-				s := usable_f64_at(win, i, now, cfg.read)!
-				if !s.ok {
-					continue
-				}
-				hd := math.abs(s.val / 2.0 - mean / 2.0)
-				if hd > half_scale {
-					half_scale = hd
-				}
-			}
-			mut scaled_moments := stats.new_moments(.reject) or {
+			mut moments := stats.new_moments(.reject) or {
 				errors.destroy_error(err)
 				return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize moments')
 			}
@@ -685,35 +1055,48 @@ pub fn estimate_mean_f64(win &Window[f64], source provenance.Source, model prove
 				if !s.ok {
 					continue
 				}
-				d := if half_scale > 0.0 { (s.val / 2.0 - mean / 2.0) / half_scale } else { 0.0 }
-				scaled_moments.add(d) or {
+				moments.add((s.val - x0) / scale) or {
 					errors.destroy_error(err)
 					return errors.new_literal(err_overflow, .invalid_input, 'moments add overflow or non-finite value')
 				}
 			}
-			sd_scaled := scaled_moments.std_dev(1) or {
+			sd_scaled := moments.std_dev(1) or {
 				errors.destroy_error(err)
 				return errors.new_literal(err_overflow, .invalid_input, 'moments std_dev overflow')
 			}
-			sd = sd_scaled * half_scale * 2.0
+			base_sd := if cfg.uncertainty_mode == .standard_error {
+				sd_scaled / math.sqrt(f64(usable_count))
+			} else {
+				sd_scaled
+			}
+			sigma = base_sd * scale
 		}
-		if !math.is_finite(sd) {
-			return errors.new_literal(err_overflow, .invalid_input, 'non-finite sample std_dev')
+		if shift_overflow || !math.is_finite(sigma) {
+			// 106-bit exponent-separated variance sum avoids both shift overflow and
+			// boundary false overflows near max_f64.
+			neg_mean := series_dd_neg(mean_dd)
+			mut sum_sq := SeriesDD{}
+			for i := 0; i < win.count; i++ {
+				s := usable_f64_at(win, i, now, cfg.read)!
+				if !s.ok {
+					continue
+				}
+				d := series_dd_add(series_dd_from_f64(s.val), neg_mean)
+				sum_sq = series_dd_add(sum_sq, series_dd_mul(d, d))
+			}
+			denom := if cfg.uncertainty_mode == .standard_error {
+				series_dd_mul(series_dd_from_f64(f64(usable_count)), series_dd_from_f64(f64(usable_count - 1)))
+			} else {
+				series_dd_from_f64(f64(usable_count - 1))
+			}
+			sigma = series_dd_to_f64_exact(series_dd_sqrt(series_dd_div(sum_sq, denom)))
 		}
-		if cfg.uncertainty_mode == .standard_error {
-			se := sd / math.sqrt(f64(usable_count))
-			if !math.is_finite(se) {
-				return errors.new_literal(err_overflow, .invalid_input, 'non-finite standard error')
-			}
-			unc = uncertainty.from_std_dev(se) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_overflow, .invalid_input, 'invalid standard error uncertainty')
-			}
-		} else {
-			unc = uncertainty.from_std_dev(sd) or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_overflow, .invalid_input, 'invalid std_dev uncertainty')
-			}
+		if !math.is_finite(sigma) {
+			return errors.new_literal(err_overflow, .invalid_input, 'non-finite sample uncertainty')
+		}
+		unc = uncertainty.from_std_dev(sigma) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .invalid_input, 'invalid sample uncertainty')
 		}
 	} else {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'unset uncertainty_mode')

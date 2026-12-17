@@ -708,3 +708,722 @@ fn test_numerical_hardening_extremes_and_cancellation() ! {
 	assert iv_sum.lower() == 1.0
 	assert iv_sum.upper() == 1.0 + math.ldexp(1.0, -52)
 }
+
+fn test_hardening_interval_add_sub_twosum_overflow() ! {
+	// Bug #1: Knuth TwoSum overflow in add_down/add_up when |a| < |b| near +/-max_f64.
+	// Exact sum of -1.5*ULP(max_f64) + max_f64 = max_f64 - 1.5*ULP; nearest-even rounds UP
+	// to max_f64 - 1*ULP, so outward-rounded lower bound MUST step down to max_f64 - 2*ULP.
+	half_ulp := math.ldexp(1.0, 970)
+	ulp_max := math.ldexp(1.0, 971)
+	iv_neg_shift := new_interval(-3.0 * half_ulp, -3.0 * half_ulp)!
+	iv_max := new_interval(math.max_f64, math.max_f64)!
+	sum_hi := iv_neg_shift.add(iv_max)!
+	assert sum_hi.lower() == math.max_f64 - 2.0 * ulp_max
+	assert sum_hi.upper() == math.max_f64 - ulp_max
+
+	// Symmetric upper-bound witness via add and sub: +1.5*ULP - max_f64 = -(max_f64 - 1.5*ULP),
+	// nearest-even rounds DOWN to -(max_f64 - 1*ULP), so upper bound MUST step up to -(max_f64 - 2*ULP).
+	iv_pos_shift := new_interval(3.0 * half_ulp, 3.0 * half_ulp)!
+	iv_neg_max := new_interval(-math.max_f64, -math.max_f64)!
+	sum_lo := iv_pos_shift.add(iv_neg_max)!
+	assert sum_lo.lower() == -(math.max_f64 - ulp_max)
+	assert sum_lo.upper() == -(math.max_f64 - 2.0 * ulp_max)
+
+	diff_lo := iv_pos_shift.sub(iv_max)!
+	assert diff_lo.lower() == -(math.max_f64 - ulp_max)
+	assert diff_lo.upper() == -(math.max_f64 - 2.0 * ulp_max)
+}
+
+fn test_hardening_interval_scale_subnormal_underflow() ! {
+	// Bug #2: mul_down/mul_up subnormal underflow in Interval.scale.
+	min_sub := math.f64_from_bits(u64(1))
+	// Total product underflow: [1e-200, 2e-200] * 1e-200 = [1e-400, 2e-400] must enclose > 0
+	iv_tiny_pos := new_interval(1e-200, 2e-200)!
+	s_tiny_pos := iv_tiny_pos.scale(1e-200)!
+	assert s_tiny_pos.lower() == 0.0
+	assert s_tiny_pos.upper() == min_sub
+
+	iv_tiny_neg := new_interval(-2e-200, -1e-200)!
+	s_tiny_neg := iv_tiny_neg.scale(1e-200)!
+	assert s_tiny_neg.lower() == -min_sub
+	assert s_tiny_neg.upper() == 0.0
+
+	// Subnormal fma residual underflow: 5*min_sub*0.5 = 2.5*min_sub -> [2*min_sub, 3*min_sub]
+	iv_5sub := new_interval(5.0 * min_sub, 5.0 * min_sub)!
+	s_5sub := iv_5sub.scale(0.5)!
+	assert s_5sub.lower() == 2.0 * min_sub
+	assert s_5sub.upper() == 3.0 * min_sub
+
+	// 3*min_sub*0.5 = 1.5*min_sub -> [1*min_sub, 2*min_sub]
+	iv_3sub := new_interval(3.0 * min_sub, 3.0 * min_sub)!
+	s_3sub := iv_3sub.scale(0.5)!
+	assert s_3sub.lower() == min_sub
+	assert s_3sub.upper() == 2.0 * min_sub
+}
+
+fn test_hardening_scalar_fusion_convexity_and_max_f64() ! {
+	// Bug #3: fuse_scalar_gaussian convexity & non-overflow when q < 1.0536e-8 (fl(1 + q^2) == 1.0).
+	fm_cvx, fs_cvx := fuse_scalar_gaussian(1.5, 1.0, 1.4, 9.53e7)!
+	assert fm_cvx >= 1.4 && fm_cvx <= 1.5
+	assert fs_cvx > 0.0 && fs_cvx <= 1.0
+	fm_cvx_rev, fs_cvx_rev := fuse_scalar_gaussian(1.4, 9.53e7, 1.5, 1.0)!
+	assert math.f64_bits(fm_cvx) == math.f64_bits(fm_cvx_rev)
+	assert math.f64_bits(fs_cvx) == math.f64_bits(fs_cvx_rev)
+
+	fm_max, fs_max := fuse_scalar_gaussian(math.max_f64, 1.0, math.max_f64 * 0.99, 9.53e7)!
+	assert math.is_finite(fm_max)
+	assert fm_max >= math.max_f64 * 0.99 && fm_max <= math.max_f64
+	assert fs_max > 0.0 && fs_max <= 1.0
+
+	// Equal-std bit-exact commutativity including opposite-sign extremes
+	fm_eq1, fs_eq1 := fuse_scalar_gaussian(-math.max_f64, 2.0, math.max_f64, 2.0)!
+	fm_eq2, fs_eq2 := fuse_scalar_gaussian(math.max_f64, 2.0, -math.max_f64, 2.0)!
+	assert fm_eq1 == 0.0 && fm_eq2 == 0.0
+	assert math.f64_bits(fs_eq1) == math.f64_bits(fs_eq2)
+}
+
+fn test_hardening_covariance_scale_linear_subnormal_psd() ! {
+	// Bug #4: Covariance.scale_linear must never return a non-PSD / Cauchy-Schwarz-violating matrix
+	// under extreme subnormal downscaling.
+	exact_cfg := CovarianceConfig{}
+	mut m_zero_diag := [1.0, 2.01, 2.01, 4.05]
+	defer {
+		unsafe { m_zero_diag.free() }
+	}
+	mut c_zd := new_covariance(2, m_zero_diag, exact_cfg)!
+	defer {
+		c_zd.destroy()
+	}
+	if mut bad_sc := c_zd.scale_linear(math.ldexp(1.0, -538)) {
+		bad_sc.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_overflow)
+	}
+
+	mut m_indef := [1.0, 1.51, 1.51, 2.30]
+	defer {
+		unsafe { m_indef.free() }
+	}
+	mut c_indef := new_covariance(2, m_indef, exact_cfg)!
+	defer {
+		c_indef.destroy()
+	}
+	if mut bad_sc2 := c_indef.scale_linear(math.ldexp(1.0, -537)) {
+		bad_sc2.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_overflow)
+	}
+
+	// Valid diagonal subnormal scaling remains PSD and succeeds
+	mut d_sub := [4.0, 9.0]
+	defer {
+		unsafe { d_sub.free() }
+	}
+	mut c_dsub := new_diagonal_covariance(d_sub)!
+	defer {
+		c_dsub.destroy()
+	}
+	mut sc_ok := c_dsub.scale_linear(math.ldexp(1.0, -537))!
+	defer {
+		sc_ok.destroy()
+	}
+	min_sub := math.f64_from_bits(u64(1))
+	assert sc_ok.at(0, 0)! == 4.0 * min_sub
+	assert sc_ok.at(1, 1)! == 9.0 * min_sub
+}
+
+fn check_scale_linear_exact_psd(c Covariance, factor f64, exact_cfg CovarianceConfig) ! {
+	mut sc := c.scale_linear(factor)!
+	defer {
+		sc.destroy()
+	}
+	mut buf := []f64{len: 4, cap: 4}
+	defer {
+		unsafe { buf.free() }
+	}
+	sc.copy_into(mut buf)!
+	mut reval := new_covariance(2, buf, exact_cfg)!
+	reval.destroy()
+}
+
+fn test_hardening_round2_covariance_psd_scalar_fusion_and_subnormal_rounding() ! {
+	exact_cfg := CovarianceConfig{}
+	min_sub := math.f64_from_bits(u64(1))
+
+	// Adv #2: indefinite subnormal u*[[1,2],[2,3]] (det = -u^2) MUST be rejected by new_covariance
+	// AND by scale_linear on [[1,1.6],[1.6,3]] * (2^-537)^2.
+	mut sub_indef := [min_sub, 2.0 * min_sub, 2.0 * min_sub, 3.0 * min_sub]
+	defer {
+		unsafe { sub_indef.free() }
+	}
+	if mut bad_sub := new_covariance(2, sub_indef, exact_cfg) {
+		bad_sub.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_psd)
+	}
+
+	mut m16 := [1.0, 1.6, 1.6, 3.0]
+	defer {
+		unsafe { m16.free() }
+	}
+	mut c16 := new_covariance(2, m16, exact_cfg)!
+	defer {
+		c16.destroy()
+	}
+	if mut bad_16 := c16.scale_linear(math.ldexp(1.0, -537)) {
+		bad_16.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_overflow)
+	}
+
+	// Adv #3 & Rev M1a: normal-range rank-1 scaling & addition preserve exact PSD
+	mut r1_139 := [1.0, 3.0, 3.0, 9.0]
+	defer {
+		unsafe { r1_139.free() }
+	}
+	mut c_139 := new_covariance(2, r1_139, exact_cfg)!
+	defer {
+		c_139.destroy()
+	}
+	factors := [0.1, 0.1274, 0.1822, 0.1959]!
+	for factor in factors {
+		check_scale_linear_exact_psd(c_139, factor, exact_cfg)!
+	}
+	mut small_r1 := c_139.scale_linear(math.sqrt(3.0 * math.ldexp(1.0, -55)))!
+	defer {
+		small_r1.destroy()
+	}
+	mut sum_r1 := c_139.add(small_r1)!
+	defer {
+		sum_r1.destroy()
+	}
+	mut sum_buf := []f64{len: 4, cap: 4}
+	defer {
+		unsafe { sum_buf.free() }
+	}
+	sum_r1.copy_into(mut sum_buf)!
+	mut sum_reval := new_covariance(2, sum_buf, exact_cfg)!
+	sum_reval.destroy()
+
+	// Rev M1b: tolerant covariance built with psd_tol > 0 scales consistently across magnitudes
+	tol_cfg := CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 1e-9
+	}
+	mut m_tol := [1.0, 1.0 + 1e-10, 1.0 + 1e-10, 1.0]
+	defer {
+		unsafe { m_tol.free() }
+	}
+	mut c_tol := new_covariance(2, m_tol, tol_cfg)!
+	defer {
+		c_tol.destroy()
+	}
+	mut c_tol_500 := c_tol.scale_linear(math.ldexp(1.0, -500))!
+	c_tol_500.destroy()
+	mut c_tol_515 := c_tol.scale_linear(math.ldexp(1.0, -515))!
+	c_tol_515.destroy()
+
+	// Adv #6 & Adv #13: fuse_scalar_gaussian cancellation precision, opposite extremes, +0.0 canon
+	fm_can, fs_can := fuse_scalar_gaussian(math.ldexp(1.0, 1000), 1.0, -9.0 * math.ldexp(1.0,
+		1000), 3.0)!
+	assert fm_can == 0.0
+	assert fs_can > 0.0
+
+	eps := math.ldexp(1.0, -52)
+	fm_opp, _ := fuse_scalar_gaussian(math.max_f64, 1.0, -math.max_f64, 1.0 + eps)!
+	exp_opp := 3.9916806190694387e292
+	assert math.abs(fm_opp - exp_opp) / exp_opp < 1e-14
+
+	// Rev L4: unequal std opposite extremes
+	fm_un_opp, _ := fuse_scalar_gaussian(-math.max_f64, 1.0, math.max_f64, 3.0)!
+	exp_un_opp := -0.8 * math.max_f64
+	assert math.abs(fm_un_opp - exp_un_opp) / math.abs(exp_un_opp) < 1e-14
+
+	// Signed-zero bit-exact commutativity
+	neg_z := math.copysign(0.0, -1.0)
+	fz1, _ := fuse_scalar_gaussian(neg_z, 1.0, 0.0, 2.0)!
+	fz2, _ := fuse_scalar_gaussian(0.0, 2.0, neg_z, 1.0)!
+	assert math.f64_bits(fz1) == math.f64_bits(0.0)
+	assert math.f64_bits(fz2) == math.f64_bits(0.0)
+
+	// Adv #10: single-rounded subnormal mul3_scaled preserves min_sub (no false underflow to 0)
+	mut c_sub1 := new_isotropic_covariance(1, 1.1250000000000002)!
+	defer {
+		c_sub1.destroy()
+	}
+	mut c_sub1_sc := c_sub1.scale_linear((2.0 / 3.0) * math.ldexp(1.0, -537))!
+	defer {
+		c_sub1_sc.destroy()
+	}
+	assert c_sub1_sc.at(0, 0)! == min_sub
+
+	// Rev L1: positive std_dev / 1x1 variance collapsing to 0.0 fails closed with err_overflow
+	mut u_tiny := from_std_dev(1e-200)!
+	defer {
+		u_tiny.destroy()
+	}
+	if mut bad_u := u_tiny.scale_linear(1e-200) {
+		bad_u.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_overflow)
+	}
+	mut c_tiny1 := new_isotropic_covariance(1, 1e-200)!
+	defer {
+		c_tiny1.destroy()
+	}
+	if mut bad_c1 := c_tiny1.scale_linear(1e-100) {
+		bad_c1.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_overflow)
+	}
+}
+
+fn test_hardening_round3_bareiss_psd_159bit_fusion_and_isolated_subnormals() ! {
+	exact_cfg := CovarianceConfig{}
+	min_sub := math.f64_from_bits(u64(1))
+	eps := math.ldexp(1.0, -52)
+
+	// Rev-R2 H1a: valid PSD with mixed subnormal and large normal diagonals MUST be accepted
+	mut m_h1a := [1e-320, 1e-158, 1e-158, 1e6]
+	defer {
+		unsafe { m_h1a.free() }
+	}
+	mut c_h1a := new_covariance(2, m_h1a, exact_cfg)!
+	c_h1a.destroy()
+
+	// Rev-R2 H1b: indefinite 3x3 hex matrix MUST be rejected
+	f_h1b := [
+		math.f64_from_bits(u64(0x5f30000000000000)),
+		math.f64_from_bits(u64(0xe058bf3c00000000)),
+		math.f64_from_bits(u64(0x8000000000048000)),
+		math.f64_from_bits(u64(0xe058bf3c00000000)),
+		math.f64_from_bits(u64(0x61832350d4b08000)),
+		math.f64_from_bits(u64(0x8000000000038000)),
+		math.f64_from_bits(u64(0x8000000000048000)),
+		math.f64_from_bits(u64(0x8000000000038000)),
+		math.f64_from_bits(u64(0x0000000000010000)),
+	]
+	defer {
+		unsafe { f_h1b.free() }
+	}
+	if mut bad_h1b := new_covariance(3, f_h1b, exact_cfg) {
+		bad_h1b.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_psd)
+	}
+
+	// Adv-R2 #2a/b: extreme 2x2 indefinite rejected, extreme rank-1 PSD accepted
+	mut m_adv2a := [math.ldexp(1.0, 1022), 1.25 * math.ldexp(1.0, 485), 1.25 * math.ldexp(1.0, 485),
+		1.5 * math.ldexp(1.0, -52)]
+	defer {
+		unsafe { m_adv2a.free() }
+	}
+	if mut bad2a := new_covariance(2, m_adv2a, exact_cfg) {
+		bad2a.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_psd)
+	}
+	mut m_adv2b := [math.ldexp(1.0, 1022), math.ldexp(1.0, -26), math.ldexp(1.0, -26), min_sub]
+	defer {
+		unsafe { m_adv2b.free() }
+	}
+	mut c_adv2b := new_covariance(2, m_adv2b, exact_cfg)!
+	c_adv2b.destroy()
+
+	// Adv-R2 #3a/b/c/d: delta=2^-30 indefinite rejected; valid rank-2 [[1,1,3],[1,2,4],[3,4,10]] accepted;
+	// 3x3 scale_linear(0.1) and A.add(B) preserve exact PSD.
+	d30 := math.ldexp(1.0, -30)
+	mut m_d30 := [1.0, d30, 0.0, d30, 1.0, 1.0, 0.0, 1.0, 1.0]
+	defer {
+		unsafe { m_d30.free() }
+	}
+	if mut bad_d30 := new_covariance(3, m_d30, exact_cfg) {
+		bad_d30.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_psd)
+	}
+	mut m_r2 := [1.0, 1.0, 3.0, 1.0, 2.0, 4.0, 3.0, 4.0, 10.0]
+	defer {
+		unsafe { m_r2.free() }
+	}
+	mut c_r2 := new_covariance(3, m_r2, exact_cfg)!
+	c_r2.destroy()
+
+	mut m_3c := [1.0, 3.0, 6.0, 3.0, 10.0, 19.0, 6.0, 19.0, 37.0]
+	defer {
+		unsafe { m_3c.free() }
+	}
+	mut c_3c := new_covariance(3, m_3c, exact_cfg)!
+	defer {
+		c_3c.destroy()
+	}
+	mut sc_3c := c_3c.scale_linear(0.1)!
+	defer {
+		sc_3c.destroy()
+	}
+	mut buf_3c := []f64{len: 9, cap: 9}
+	defer {
+		unsafe { buf_3c.free() }
+	}
+	sc_3c.copy_into(mut buf_3c)!
+	mut reval_3c := new_covariance(3, buf_3c, exact_cfg)!
+	reval_3c.destroy()
+
+	mut m_3d := [1.0, 1.0, 2.0, 1.0, 2.0, 3.0, 2.0, 3.0, 5.0]
+	defer {
+		unsafe { m_3d.free() }
+	}
+	mut c_3da := new_covariance(3, m_3d, exact_cfg)!
+	defer {
+		c_3da.destroy()
+	}
+	mut c_3db := c_3da.scale_linear(0.7)!
+	defer {
+		c_3db.destroy()
+	}
+	mut c_3dsum := c_3da.add(c_3db)!
+	defer {
+		c_3dsum.destroy()
+	}
+	mut buf_3d := []f64{len: 9, cap: 9}
+	defer {
+		unsafe { buf_3d.free() }
+	}
+	c_3dsum.copy_into(mut buf_3d)!
+	mut reval_3d := new_covariance(3, buf_3d, exact_cfg)!
+	reval_3d.destroy()
+
+	// Adv-R2 #8: unrelated subnormal block does not block normal-block diagonal repair
+	mut m_blk := [1.0, 3.0, 0.0, 3.0, 9.0, 0.0, 0.0, 0.0, math.ldexp(1.0, -1022)]
+	defer {
+		unsafe { m_blk.free() }
+	}
+	mut c_blk := new_covariance(3, m_blk, exact_cfg)!
+	defer {
+		c_blk.destroy()
+	}
+	mut sc_blk := c_blk.scale_linear(0.1822)!
+	sc_blk.destroy()
+
+	// Adv-R2 #11: huge psd_tol metadata on 1x1 covariance does not cause spurious overflow on add/scale
+	mut m_one := [1.0]
+	defer {
+		unsafe { m_one.free() }
+	}
+	mut c_one_tol := new_covariance(1, m_one, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: math.ldexp(1.0, 1023)
+	})!
+	defer {
+		c_one_tol.destroy()
+	}
+	mut c_one_add := c_one_tol.add(c_one_tol)!
+	assert c_one_add.at(0, 0)! == 2.0
+	c_one_add.destroy()
+	mut c_one_sc := c_one_tol.scale_linear(2.0)!
+	assert c_one_sc.at(0, 0)! == 4.0
+	c_one_sc.destroy()
+
+	// Adv-R2 #5: 159-bit triple-product cancellation in fuse_scalar_gaussian
+	m_1000 := math.ldexp(1.0, 1000)
+	fm_159, _ := fuse_scalar_gaussian(m_1000, 1.0 + eps, -m_1000 * (1.0 + 4.0 * eps),
+		1.0 + 3.0 * eps)!
+	exp_159 := -2.3460990090014667e254
+	assert math.abs(fm_159 - exp_159) / math.abs(exp_159) < 1e-14
+
+	// Rev-R2 L1: exact 159-bit single-rounded mul3_scaled
+	got_m3 := mul3_scaled(math.f64_from_bits(u64(0x3fffffffffffffff)), 1.0 + eps, 1.0 + eps)
+	assert math.f64_bits(got_m3) == u64(0x4000000000000001)
+
+	// Rev-R3 H1: exact BigInt Bareiss accepts valid 4x4 Gram + 3x3 rank-2 and rejects indefinite 4x4
+	mut rev3_w1 := [
+		106.0 * (1.0 + eps),
+		81.0,
+		-15.0,
+		52.0,
+		81.0,
+		97.0,
+		-27.0,
+		-4.0,
+		-15.0,
+		-27.0,
+		9.0,
+		12.0,
+		52.0,
+		-4.0,
+		12.0,
+		80.0,
+	]
+	defer {
+		unsafe { rev3_w1.free() }
+	}
+	mut c_r3w1 := new_covariance(4, rev3_w1, exact_cfg)!
+	c_r3w1.destroy()
+
+	mut rev3_w2 := [
+		math.f64_from_bits(u64(0x42913ff2e934a800)),
+		math.f64_from_bits(u64(0x4158eb7400000000)),
+		-math.f64_from_bits(u64(0x42489c978b798000)),
+		math.f64_from_bits(u64(0x4158eb7400000000)),
+		10.0,
+		-math.f64_from_bits(u64(0x412b67a200000000)),
+		-math.f64_from_bits(u64(0x42489c978b798000)),
+		-math.f64_from_bits(u64(0x412b67a200000000)),
+		math.f64_from_bits(u64(0x4255fa0555484000)),
+	]
+	defer {
+		unsafe { rev3_w2.free() }
+	}
+	mut c_r3w2 := new_covariance(3, rev3_w2, exact_cfg)!
+	c_r3w2.destroy()
+
+	mut rev3_w3 := [
+		math.f64_from_bits(u64(0x4340000008000002)),
+		math.f64_from_bits(u64(0x41b0000005000001)),
+		math.f64_from_bits(u64(0x41b0000005000000)),
+		math.f64_from_bits(u64(0x4330000014000004)),
+		math.f64_from_bits(u64(0x41b0000005000001)),
+		math.f64_from_bits(u64(0x433000000800000a)),
+		math.f64_from_bits(u64(0x433000000800000a)),
+		math.f64_from_bits(u64(0x41a8000006000000)),
+		math.f64_from_bits(u64(0x41b0000005000000)),
+		math.f64_from_bits(u64(0x433000000800000a)),
+		math.f64_from_bits(u64(0x433000000800000a)),
+		math.f64_from_bits(u64(0x41a8000006000000)),
+		math.f64_from_bits(u64(0x4330000014000004)),
+		math.f64_from_bits(u64(0x41a8000006000000)),
+		math.f64_from_bits(u64(0x41a8000006000000)),
+		math.f64_from_bits(u64(0x433000000800000a)),
+	]
+	defer {
+		unsafe { rev3_w3.free() }
+	}
+	if mut bad_r3w3 := new_covariance(4, rev3_w3, exact_cfg) {
+		bad_r3w3.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_psd)
+	}
+
+	// Rev-R3 L2: exact 0.5-ULP nearest-even rounding in fuse_scalar_gaussian
+	fm_l2, _ := fuse_scalar_gaussian(-math.ldexp(1.0, 1004), 8.0 * (1.0 - math.ldexp(1.0, -53)),
+		min_sub, 8.0)!
+	assert math.f64_bits(fm_l2) == math.f64_bits(-math.f64_from_bits(u64(0x7ea0000000000001)))
+
+	// Rev-R4 H1: indefinite 4x4 with exact 4th pivot -3e-16 MUST be rejected (Rump certificate blocks false accept)
+	mut rev4_h1 := [
+		1.0,
+		math.f64_from_bits(u64(0x3fe34c415f381d79)),
+		math.f64_from_bits(u64(0x3fe29325593ff3df)),
+		math.f64_from_bits(u64(0x3fe30743f4aedd02)),
+		math.f64_from_bits(u64(0x3fe34c415f381d79)),
+		math.f64_from_bits(u64(0x3fd74686b038f2f6)),
+		math.f64_from_bits(u64(0x3fd667432f3194a1)),
+		math.f64_from_bits(u64(0x3fd6f350f3c507c7)),
+		math.f64_from_bits(u64(0x3fe29325593ff3df)),
+		math.f64_from_bits(u64(0x3fd667432f3194a1)),
+		math.f64_from_bits(u64(0x3fde4ae04345efcf)),
+		math.f64_from_bits(u64(0x3fdbcb42ecc36d58)),
+		math.f64_from_bits(u64(0x3fe30743f4aedd02)),
+		math.f64_from_bits(u64(0x3fd6f350f3c507c7)),
+		math.f64_from_bits(u64(0x3fdbcb42ecc36d58)),
+		math.f64_from_bits(u64(0x3fe3cd613e4d24bf)),
+	]
+	defer {
+		unsafe { rev4_h1.free() }
+	}
+	if mut bad_r4h1 := new_covariance(4, rev4_h1, exact_cfg) {
+		bad_r4h1.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_psd)
+	}
+
+	// Adv-R4 #1: 5x5 tridiagonal [1, 1, M^2+1, M^2+1, M^2+1], off [2^-60, M, M, M], M=2^24 (det < 0)
+	m24 := math.ldexp(1.0, 24)
+	m24_sq := m24 * m24 + 1.0
+	t60 := math.ldexp(1.0, -60)
+	mut adv4_1 := [
+		1.0,
+		t60,
+		0.0,
+		0.0,
+		0.0,
+		t60,
+		1.0,
+		m24,
+		0.0,
+		0.0,
+		0.0,
+		m24,
+		m24_sq,
+		m24,
+		0.0,
+		0.0,
+		0.0,
+		m24,
+		m24_sq,
+		m24,
+		0.0,
+		0.0,
+		0.0,
+		m24,
+		m24_sq,
+	]
+	defer {
+		unsafe { adv4_1.free() }
+	}
+	if mut bad_a41 := new_covariance(5, adv4_1, exact_cfg) {
+		bad_a41.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_not_psd)
+	}
+
+	// Rev-R4 M2: 64x64 singular 2x2 block + 62x62 2^1000 diagonal + subnormal off-diagonals
+	// completes in milliseconds via connected-component + Rump decomposition (not minutes!).
+	mut m64_m2 := []f64{len: 64 * 64, cap: 64 * 64}
+	defer {
+		unsafe { m64_m2.free() }
+	}
+	d1000 := math.ldexp(1.0, 1000)
+	m64_m2[0] = d1000
+	m64_m2[1] = d1000
+	m64_m2[64] = d1000
+	m64_m2[65] = d1000
+	for i := 2; i < 64; i++ {
+		m64_m2[i * 64 + i] = d1000
+		for j := i + 1; j < 64; j++ {
+			m64_m2[i * 64 + j] = min_sub
+			m64_m2[j * 64 + i] = min_sub
+		}
+	}
+	mut c64_m2 := new_covariance(64, m64_m2, exact_cfg)!
+	c64_m2.destroy()
+}
+
+fn test_hardening_round6_and_round7_psd_and_strict_pd() ! {
+	exact_cfg := CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	}
+	d1000 := math.ldexp(1.0, 1000)
+	min_sub := math.f64_from_bits(u64(1))
+	c_tiny := math.ldexp(1.0, -1000)
+
+	// Adv-R5 #6: 64x64 sign-opposite rows (row 1 == -row 0 except diagonal) deduplicated cleanly
+	mut m64_neg := []f64{len: 64 * 64, cap: 64 * 64}
+	defer {
+		unsafe { m64_neg.free() }
+	}
+	for i := 0; i < 64; i++ {
+		m64_neg[i * 64 + i] = d1000
+		for j := i + 1; j < 64; j++ {
+			m64_neg[i * 64 + j] = min_sub
+			m64_neg[j * 64 + i] = min_sub
+		}
+	}
+	m64_neg[1] = -d1000
+	m64_neg[64] = -d1000
+	for j := 2; j < 64; j++ {
+		m64_neg[1 * 64 + j] = -m64_neg[j]
+		m64_neg[j * 64 + 1] = -m64_neg[j]
+	}
+	mut c64_neg := new_covariance(64, m64_neg, exact_cfg)!
+	c64_neg.destroy()
+
+	// Rev-R5 MEDIUM: 64x64 rank-2 3x3 core [[1,0,1],[0,1,1],[1,1,2]] coupled to 61 nodes by 2^-1000
+	// (row 2 = row 0 + row 1 across all 64 columns), deflated via exact nullspace M*u == 0.
+	mut m64_r5 := []f64{len: 64 * 64, cap: 64 * 64}
+	defer {
+		unsafe { m64_r5.free() }
+	}
+	m64_r5[0 * 64 + 0] = 1.0
+	m64_r5[1 * 64 + 1] = 1.0
+	m64_r5[0 * 64 + 2] = 1.0
+	m64_r5[2 * 64 + 0] = 1.0
+	m64_r5[1 * 64 + 2] = 1.0
+	m64_r5[2 * 64 + 1] = 1.0
+	m64_r5[2 * 64 + 2] = 2.0
+	for i := 3; i < 64; i++ {
+		m64_r5[i * 64 + i] = 1.0
+		m64_r5[0 * 64 + i] = c_tiny
+		m64_r5[i * 64 + 0] = c_tiny
+		m64_r5[1 * 64 + i] = c_tiny
+		m64_r5[i * 64 + 1] = c_tiny
+		m64_r5[2 * 64 + i] = 2.0 * c_tiny
+		m64_r5[i * 64 + 2] = 2.0 * c_tiny
+		for j := i + 1; j < 64; j++ {
+			m64_r5[i * 64 + j] = c_tiny
+			m64_r5[j * 64 + i] = c_tiny
+		}
+	}
+	mut c64_r5 := new_covariance(64, m64_r5, exact_cfg)!
+	c64_r5.destroy()
+
+	// Rev-R6 MEDIUM-1: non-dyadic nullvector (3, 1, -1, 0, ...) on 64x64 core [[1,0,3],[0,1,1],[3,1,10]]
+	// coupled to 61 nodes by c = 2^-1000 -> deflated via CF rationalization without Bareiss cliff.
+	mut m64_r6 := []f64{len: 64 * 64, cap: 64 * 64}
+	defer {
+		unsafe { m64_r6.free() }
+	}
+	m64_r6[0 * 64 + 0] = 1.0
+	m64_r6[1 * 64 + 1] = 1.0
+	m64_r6[0 * 64 + 2] = 3.0
+	m64_r6[2 * 64 + 0] = 3.0
+	m64_r6[1 * 64 + 2] = 1.0
+	m64_r6[2 * 64 + 1] = 1.0
+	m64_r6[2 * 64 + 2] = 10.0
+	for i := 3; i < 64; i++ {
+		m64_r6[i * 64 + i] = 1.0
+		m64_r6[0 * 64 + i] = c_tiny
+		m64_r6[i * 64 + 0] = c_tiny
+		m64_r6[1 * 64 + i] = c_tiny
+		m64_r6[i * 64 + 1] = c_tiny
+		m64_r6[2 * 64 + i] = 4.0 * c_tiny
+		m64_r6[i * 64 + 2] = 4.0 * c_tiny
+		for j := i + 1; j < 64; j++ {
+			m64_r6[i * 64 + j] = c_tiny
+			m64_r6[j * 64 + i] = c_tiny
+		}
+	}
+	mut c64_r6 := new_covariance(64, m64_r6, exact_cfg)!
+	c64_r6.destroy()
+
+	// Adv-R6 MEDIUM #3: 64x64 H=2^1018, p=2^-1074, core H*[[1,0,3],[0,1,3],[3,3,18]]
+	// (nullvector [-3,-3,1,0,...]), cross [p,-p,0], remaining 61x61 H*(I + 11^T).
+	h1018 := math.ldexp(1.0, 1018)
+	mut m64_a63 := []f64{len: 64 * 64, cap: 64 * 64}
+	defer {
+		unsafe { m64_a63.free() }
+	}
+	m64_a63[0 * 64 + 0] = h1018
+	m64_a63[1 * 64 + 1] = h1018
+	m64_a63[0 * 64 + 2] = 3.0 * h1018
+	m64_a63[2 * 64 + 0] = 3.0 * h1018
+	m64_a63[1 * 64 + 2] = 3.0 * h1018
+	m64_a63[2 * 64 + 1] = 3.0 * h1018
+	m64_a63[2 * 64 + 2] = 18.0 * h1018
+	for i := 3; i < 64; i++ {
+		m64_a63[i * 64 + i] = 2.0 * h1018
+		m64_a63[0 * 64 + i] = min_sub
+		m64_a63[i * 64 + 0] = min_sub
+		m64_a63[1 * 64 + i] = -min_sub
+		m64_a63[i * 64 + 1] = -min_sub
+		for j := i + 1; j < 64; j++ {
+			m64_a63[i * 64 + j] = h1018
+			m64_a63[j * 64 + i] = h1018
+		}
+	}
+	mut c64_a63 := new_covariance(64, m64_a63, exact_cfg)!
+	c64_a63.destroy()
+}
