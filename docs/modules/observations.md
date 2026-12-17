@@ -14,7 +14,7 @@ Root module `observations` re-maps lower-layer provenance/uncertainty/units
 errors into its own disjoint code block (`200000..200099`), destroying any
 consumed lower-layer error exactly once before returning:
 
-- `pub const version = '0.3.0'`
+- `pub const version = '0.3.1'`
 
 | Constant | Code | `base.errors.Code` | Raised by |
 | --- | --- | --- | --- |
