@@ -1202,3 +1202,608 @@ fn test_hardening_round7_singular_ghost_pivot_strict_pd() ! {
 	}
 	check_singular_ghost_cov(c_ghost)!
 }
+
+fn test_polish_downdate_exact_rho_vs_cancel_eps() ! {
+	// Adv-R7 MEDIUM #4: L = diag(3,1,1,1), alpha = 1,
+	// v = [1, 0.9428090415820103, 9.233868111523549e-9, 1.6261209585358824e-16].
+	// Exact rho^2 - chol_cancel_eps ~= +2.1487e-48 > 0 (rounds to chol_cancel_eps in 106-bit DD),
+	// so exact PsdBigInt comparison inside cholesky_solve_exact_bi MUST accept.
+	p4 := [
+		9.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+	]
+	v4 := [1.0, 0.9428090415820103, 9.233868111523549e-9, 1.6261209585358824e-16]
+	defer {
+		unsafe {
+			p4.free()
+			v4.free()
+		}
+	}
+	mut cov4 := new_covariance(4, p4, CovarianceConfig{})!
+	defer {
+		cov4.destroy()
+	}
+	mut fac4 := cholesky_from_covariance(cov4)!
+	defer {
+		fac4.destroy()
+	}
+	mut fac4_down := cholesky_rank1_downdate(fac4, 1.0, v4)!
+	defer {
+		fac4_down.destroy()
+	}
+	for i := 0; i < 4; i++ {
+		assert fac4_down.at(i, i)! > 0.0
+	}
+	// Negative twin: bumping v[3] by 1 ULP drops rho^2 strictly below chol_cancel_eps (still > 0),
+	// which MUST be rejected with err_singular_covariance (200308).
+	v4_below := [1.0, 0.9428090415820103, 9.233868111523549e-9, math.nextafter(1.6261209585358824e-16,
+		1.0)]
+	defer {
+		unsafe { v4_below.free() }
+	}
+	if mut bad_below := cholesky_rank1_downdate(fac4, 1.0, v4_below) {
+		bad_below.destroy()
+		assert false
+	} else {
+		expect_chol_err(err, err_singular_covariance)
+	}
+}
+
+fn test_polish_downdate_fast_new_lik_cancellation() ! {
+	// Adv-R7 LOW #6: fast downdate cancellation on new_lik:
+	// L = [[1, 0], [0.0625, 1]], alpha = 1, v = [0.1875, 0.33333333333333326]
+	// must preserve L'[1, 0] == 1.4128359881477375e-17 (not cancel to 0.0).
+	p2 := [1.0, 0.0625, 0.0625, 1.0 + 0.0625 * 0.0625]
+	v2 := [0.1875, 0.33333333333333326]
+	defer {
+		unsafe {
+			p2.free()
+			v2.free()
+		}
+	}
+	mut cov2 := new_covariance(2, p2, CovarianceConfig{})!
+	defer {
+		cov2.destroy()
+	}
+	mut fac2 := cholesky_from_covariance(cov2)!
+	defer {
+		fac2.destroy()
+	}
+	mut fac2_down := cholesky_rank1_downdate(fac2, 1.0, v2)!
+	defer {
+		fac2_down.destroy()
+	}
+	exp_l10 := 1.4128359881477375e-17
+	got_l10 := fac2_down.at(1, 0)!
+	assert math.abs(got_l10 - exp_l10) / exp_l10 < 1e-12
+}
+
+fn test_polish_subnormal_to_covariance_and_157bit_rank1_cancellation() ! {
+	// Adv-R1 #3: 64x64 subnormal SPD covariance with diagonal [64u]*63 + [25u] and cross 5u
+	// (u = 2^-1074). Each L[63,k]^2 = (25/64)*u underflows individually to 0.0 in binary64,
+	// so to_covariance must accumulate in exponent-separated CholDD and reconstruct exact 25u.
+	u := math.f64_from_bits(u64(1))
+	n64 := 64
+	mut sub64 := []f64{len: n64 * n64, cap: n64 * n64}
+	defer {
+		unsafe { sub64.free() }
+	}
+	for i := 0; i < n64 - 1; i++ {
+		sub64[i * n64 + i] = 64.0 * u
+		sub64[i * n64 + (n64 - 1)] = 5.0 * u
+		sub64[(n64 - 1) * n64 + i] = 5.0 * u
+	}
+	sub64[(n64 - 1) * n64 + (n64 - 1)] = 25.0 * u
+	exact_cfg := CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	}
+	mut cov_sub64 := new_covariance(n64, sub64, exact_cfg)!
+	defer {
+		cov_sub64.destroy()
+	}
+	mut fac_sub64 := cholesky_from_covariance(cov_sub64)!
+	defer {
+		fac_sub64.destroy()
+	}
+	mut rec_sub64 := fac_sub64.to_covariance(exact_cfg)!
+	defer {
+		rec_sub64.destroy()
+	}
+	assert rec_sub64.at(n64 - 1, n64 - 1)! == 25.0 * u
+
+	// Adv-R1 #4: 157-bit cancellation in rank-1 downdate Givens rotation:
+	// H = 2^157, a = 0.12500000000000008, P = [[1, a*H], [a*H, 1.015625*H^2]],
+	// alpha = 0.9999999999999998, v = [0.5000000000000002, 0.2500000000000001*H]
+	// -> exact L'[1, 0] == 1.1547005383792517 (DD gave -1.4e14).
+	h157 := math.ldexp(1.0, 157)
+	a157 := 0.12500000000000008
+	p157 := [1.0, a157 * h157, a157 * h157, 1.015625 * h157 * h157]
+	v157 := [0.5000000000000002, 0.2500000000000001 * h157]
+	alpha157 := 0.9999999999999998
+	defer {
+		unsafe {
+			p157.free()
+			v157.free()
+		}
+	}
+	mut cov157 := new_covariance(2, p157, exact_cfg)!
+	defer {
+		cov157.destroy()
+	}
+	mut fac157 := cholesky_from_covariance(cov157)!
+	defer {
+		fac157.destroy()
+	}
+	mut fac157_down := cholesky_rank1_downdate(fac157, alpha157, v157)!
+	defer {
+		fac157_down.destroy()
+	}
+	exp_l10_157 := 1.1547005383792517
+	got_l10_157 := fac157_down.at(1, 0)!
+	assert math.abs(got_l10_157 - exp_l10_157) / exp_l10_157 < 1e-14
+
+	// Symmetric rank-1 update twin with negated v[1]: L*L^T + alpha*v_up*v_up^T cancels 154 bits
+	// on P'[1,0], giving exact L'[1,0] == (a*H - alpha*v0*|v1|) / sqrt(1 + alpha*v0^2) ~= 0.8944271909999159.
+	v157_up := [0.5000000000000002, -0.2500000000000001 * h157]
+	defer {
+		unsafe { v157_up.free() }
+	}
+	mut fac157_up := cholesky_rank1_update(fac157, alpha157, v157_up)!
+	defer {
+		fac157_up.destroy()
+	}
+	exp_up_l10 := 1.0 / math.sqrt(1.25)
+	got_up_l10 := fac157_up.at(1, 0)!
+	assert math.abs(got_up_l10 - exp_up_l10) / exp_up_l10 < 1e-12
+}
+
+fn test_polish_round2_exact_cov_rank1_shewchuk_to_cov_and_boundary_downdates() ! {
+	exact_cfg := CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	}
+
+	// Adv-R2 #1: 6x6 A = 6 * B * B^T (unit lower bidiagonal subdiag 65537), r = B * e_1.
+	// Rank-1 updates/downdates on exact_cov factor must preserve exact A +- e_6*e_6^T mahalanobis_sq(r) == 1/6
+	// and accept SPD downdate A - r*r^T (instead of returning 200307).
+	n6 := 6
+	s6 := 65537.0
+	mut a6 := []f64{len: n6 * n6, cap: n6 * n6}
+	mut e6 := []f64{len: n6, cap: n6}
+	mut r6 := []f64{len: n6, cap: n6}
+	defer {
+		unsafe {
+			a6.free()
+			e6.free()
+			r6.free()
+		}
+	}
+	a6[0] = 6.0
+	for i := 1; i < n6; i++ {
+		a6[i * n6 + i] = 6.0 * (s6 * s6 + 1.0)
+		a6[i * n6 + (i - 1)] = 6.0 * s6
+		a6[(i - 1) * n6 + i] = 6.0 * s6
+	}
+	e6[n6 - 1] = 1.0
+	r6[0] = 1.0
+	r6[1] = s6
+	mut cov6 := new_covariance(n6, a6, exact_cfg)!
+	defer {
+		cov6.destroy()
+	}
+	mut fac6 := cholesky_from_covariance(cov6)!
+	defer {
+		fac6.destroy()
+	}
+	exp_sixth := 1.0 / 6.0
+	mut fac6_up := cholesky_rank1_update(fac6, 1.0, e6)!
+	defer {
+		fac6_up.destroy()
+	}
+	assert math.abs(fac6_up.mahalanobis_sq(r6)! - exp_sixth) < 1e-15
+	mut fac6_dn := cholesky_rank1_downdate(fac6, 1.0, e6)!
+	defer {
+		fac6_dn.destroy()
+	}
+	assert math.abs(fac6_dn.mahalanobis_sq(r6)! - exp_sixth) < 1e-15
+	mut fac6_dn_r := cholesky_rank1_downdate(fac6, 1.0, r6)!
+	defer {
+		fac6_dn_r.destroy()
+	}
+	// Exact r^T (A - r r^T)^{-1} r = (1/6) / (1 - 1/6) = 1/5 = 0.2.
+	assert math.abs(fac6_dn_r.mahalanobis_sq(r6)! - 0.2) < 1e-15
+
+	// Adv-R2 #2: H = 2^60, t = 2^-500 -> to_covariance dot product H^2 + 1 + t^2 - H^2 = 1 + 2^-1000
+	// must reconstruct 1.0 via Shewchuk expansion (106-bit DD dropped 1 and returned 0.0).
+	h60 := math.ldexp(1.0, 60)
+	t500 := math.ldexp(1.0, -500)
+	p5 := [
+		1.0,
+		0.0,
+		0.0,
+		h60,
+		h60,
+		0.0,
+		1.0,
+		0.0,
+		1.0,
+		1.0,
+		0.0,
+		0.0,
+		1.0,
+		t500,
+		t500,
+		h60,
+		1.0,
+		t500,
+		2.0 * h60 * h60,
+		1.0,
+		h60,
+		1.0,
+		t500,
+		1.0,
+		3.0 * h60 * h60,
+	]
+	defer {
+		unsafe { p5.free() }
+	}
+	mut cov5 := new_covariance(5, p5, exact_cfg)!
+	defer {
+		cov5.destroy()
+	}
+	mut fac5 := cholesky_from_covariance(cov5)!
+	defer {
+		fac5.destroy()
+	}
+	mut rec5 := fac5.to_covariance(exact_cfg)!
+	defer {
+		rec5.destroy()
+	}
+	assert rec5.at(3, 4)! == 1.0
+
+	// Adv-R2 #3: P = [[1, 3e6], [3e6, 9e12+1]], alpha = 1639/16384, v = [0, 1].
+	// Exact second pivot = 14745/16384 < chol_cancel_eps * (9e12 + 14745/16384) -> MUST reject 200308.
+	p_a3 := [1.0, 3000000.0, 3000000.0, 9000000000001.0]
+	v_a3 := [0.0, 1.0]
+	defer {
+		unsafe {
+			p_a3.free()
+			v_a3.free()
+		}
+	}
+	mut cov_a3 := new_covariance(2, p_a3, exact_cfg)!
+	defer {
+		cov_a3.destroy()
+	}
+	mut fac_a3 := cholesky_from_covariance(cov_a3)!
+	defer {
+		fac_a3.destroy()
+	}
+	if mut bad_a3 := cholesky_rank1_downdate(fac_a3, 1639.0 / 16384.0, v_a3) {
+		bad_a3.destroy()
+		assert false
+	} else {
+		expect_chol_err(err, err_singular_covariance)
+	}
+
+	// Rev-R2 MEDIUM-1: 5x5 integer covariance with exact last-row pivot ratio 6.5e-14 < chol_cancel_eps
+	// MUST reject err_singular_covariance (200308) rather than accepting via binary64 P_new rounding.
+	p_m1 := [
+		5.0,
+		0.0,
+		0.0,
+		490090.0,
+		0.0,
+		0.0,
+		5.0,
+		-5012295.0,
+		4818605.0,
+		4313855.0,
+		0.0,
+		-5012295.0,
+		5024620233410.0,
+		-4830448881840.0,
+		-4324463394810.0,
+		490090.0,
+		4818605.0,
+		-4830448881840.0,
+		9828459331035.0,
+		3523496447750.0,
+		0.0,
+		4313855.0,
+		-4324463394810.0,
+		3523496447750.0,
+		7633969933675.0,
+	]
+	v_m1 := [-1.0, -3.0, 5.0, -5.0, 3.0]
+	defer {
+		unsafe {
+			p_m1.free()
+			v_m1.free()
+		}
+	}
+	alpha_m1 := math.ldexp(f64(u64(0x1addccacef13b7)), -121 - 52)
+	mut cov_m1 := new_covariance(5, p_m1, exact_cfg)!
+	defer {
+		cov_m1.destroy()
+	}
+	mut fac_m1 := cholesky_from_covariance(cov_m1)!
+	defer {
+		fac_m1.destroy()
+	}
+	if mut bad_m1 := cholesky_rank1_downdate(fac_m1, alpha_m1, v_m1) {
+		bad_m1.destroy()
+		assert false
+	} else {
+		expect_chol_err(err, err_singular_covariance)
+	}
+
+	// Adv-R2 #4: P = [[9, 3, 0], [3, 2, 0], [0, 0, 2^114]], alpha = 1, v = [1, 1/3, 2^56].
+	// Fast forward solve rounded q[1] to 0 -> must escalate to DD and give L'[2, 1] ~= 1.5.
+	p_a4 := [9.0, 3.0, 0.0, 3.0, 2.0, 0.0, 0.0, 0.0, math.ldexp(1.0, 114)]
+	v_a4 := [1.0, 1.0 / 3.0, math.ldexp(1.0, 56)]
+	defer {
+		unsafe {
+			p_a4.free()
+			v_a4.free()
+		}
+	}
+	mut cov_a4 := new_covariance(3, p_a4, exact_cfg)!
+	defer {
+		cov_a4.destroy()
+	}
+	mut fac_a4 := cholesky_from_covariance(cov_a4)!
+	defer {
+		fac_a4.destroy()
+	}
+	mut fac_a4_dn := cholesky_rank1_downdate(fac_a4, 1.0, v_a4)!
+	defer {
+		fac_a4_dn.destroy()
+	}
+	assert math.abs(fac_a4_dn.at(2, 1)! - 1.5) < 1e-12
+
+	// Rev-R2 LOW-1: structural zero L'[2, 0] must stay exact 0.0 (not 5.4e-34 DD noise).
+	p_l1 := [1.0, 0.0, 0.0, 0.0, 1.0, 0.3, 0.0, 0.3, 1.09]
+	v_l1 := [0.5, 0.7, 0.0]
+	defer {
+		unsafe {
+			p_l1.free()
+			v_l1.free()
+		}
+	}
+	mut cov_l1 := new_covariance(3, p_l1, exact_cfg)!
+	defer {
+		cov_l1.destroy()
+	}
+	mut fac_l1 := cholesky_from_covariance(cov_l1)!
+	defer {
+		fac_l1.destroy()
+	}
+	mut fac_l1_dn := cholesky_rank1_downdate(fac_l1, 0.5, v_l1)!
+	defer {
+		fac_l1_dn.destroy()
+	}
+	assert fac_l1_dn.at(2, 0)! == 0.0
+
+	// Rev-R2 HIGH-1: update-then-downdate on I_64 with dense v must stay fast (no 7.9s Bareiss cliff)
+	// and recover I_64 within machine precision.
+	mut cov_i64 := new_isotropic_covariance(64, 1.0)!
+	defer {
+		cov_i64.destroy()
+	}
+	mut fac_i64 := cholesky_from_covariance(cov_i64)!
+	defer {
+		fac_i64.destroy()
+	}
+	mut v_i64 := []f64{len: 64, cap: 64}
+	defer {
+		unsafe { v_i64.free() }
+	}
+	for i := 0; i < 64; i++ {
+		v_i64[i] = math.sin(f64(i + 1) * 1.37) * 0.5
+	}
+	mut fac_i64_up := cholesky_rank1_update(fac_i64, 1.0, v_i64)!
+	defer {
+		fac_i64_up.destroy()
+	}
+	mut fac_i64_rt := cholesky_rank1_downdate(fac_i64_up, 1.0, v_i64)!
+	defer {
+		fac_i64_rt.destroy()
+	}
+	for i := 0; i < 64; i++ {
+		assert math.abs(fac_i64_rt.at(i, i)! - 1.0) < 1e-13
+	}
+}
+
+fn test_polish_round3_exact_pbi_chain_det_rho_and_fma_to_cov() ! {
+	exact_cfg := CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	}
+
+	// Adv-R3 #1: 6x6 A = 6 * B * B^T (subdiag 65537), r = B * e_0, update/downdate by 2^-20 * e_5 * e_5^T.
+	// Resulting entry exceeds 53-bit binary64, so exact_p_bi must persist across operations
+	// and keep mahalanobis_sq(r) == 1/6 on both updated and downdated factors.
+	n6 := 6
+	s6 := 65537.0
+	mut a6 := []f64{len: n6 * n6, cap: n6 * n6}
+	mut e5 := []f64{len: n6, cap: n6}
+	mut r0 := []f64{len: n6, cap: n6}
+	defer {
+		unsafe {
+			a6.free()
+			e5.free()
+			r0.free()
+		}
+	}
+	a6[0] = 6.0
+	for i := 1; i < n6; i++ {
+		a6[i * n6 + i] = 6.0 * (s6 * s6 + 1.0)
+		a6[i * n6 + (i - 1)] = 6.0 * s6
+		a6[(i - 1) * n6 + i] = 6.0 * s6
+	}
+	e5[n6 - 1] = 1.0
+	r0[0] = 1.0
+	r0[1] = s6
+	alpha_m20 := math.ldexp(1.0, -20)
+	mut cov6 := new_covariance(n6, a6, exact_cfg)!
+	defer {
+		cov6.destroy()
+	}
+	mut fac6 := cholesky_from_covariance(cov6)!
+	defer {
+		fac6.destroy()
+	}
+	exp_sixth := 1.0 / 6.0
+	mut fac6_up := cholesky_rank1_update(fac6, alpha_m20, e5)!
+	defer {
+		fac6_up.destroy()
+	}
+	assert math.abs(fac6_up.mahalanobis_sq(r0)! - exp_sixth) < 1e-15
+	mut fac6_dn := cholesky_rank1_downdate(fac6, alpha_m20, e5)!
+	defer {
+		fac6_dn.destroy()
+	}
+	assert math.abs(fac6_dn.mahalanobis_sq(r0)! - exp_sixth) < 1e-15
+
+	// Adv-R3 #4 & #6: A = diag(1, [[2, 2], [2, 2 + 2^-40]]) (exact Bareiss mode factor).
+	// #4: v = [1, 0, 0], alpha = 1 - 2^-53 -> exact rho^2 = 2^-53 < chol_cancel_eps -> MUST reject 200308 (both immutable and in-place).
+	// #6: v = [1, 1, 0], alpha = 1 -> leading 2x2 is [[0, -1], [-1, 1]] (det = -1 < 0) -> MUST reject 200307 (err_not_psd).
+	a_d4 := [
+		1.0,
+		0.0,
+		0.0,
+		0.0,
+		2.0,
+		2.0,
+		0.0,
+		2.0,
+		2.0 + math.ldexp(1.0, -40),
+	]
+	v_d4 := [1.0, 0.0, 0.0]
+	v_d6 := [1.0, 1.0, 0.0]
+	defer {
+		unsafe {
+			a_d4.free()
+			v_d4.free()
+			v_d6.free()
+		}
+	}
+	mut cov_d4 := new_covariance(3, a_d4, exact_cfg)!
+	defer {
+		cov_d4.destroy()
+	}
+	mut fac_d4 := cholesky_from_covariance(cov_d4)!
+	defer {
+		fac_d4.destroy()
+	}
+	alpha_d4 := 1.0 - math.ldexp(1.0, -53)
+	if mut bad_d4 := cholesky_rank1_downdate(fac_d4, alpha_d4, v_d4) {
+		bad_d4.destroy()
+		assert false
+	} else {
+		expect_chol_err(err, err_singular_covariance)
+	}
+	if _ := fac_d4.rank1_downdate_in_place(alpha_d4, v_d4) {
+		assert false
+	} else {
+		expect_chol_err(err, err_singular_covariance)
+	}
+	assert fac_d4.at(0, 0)! == 1.0
+	if mut bad_d6 := cholesky_rank1_downdate(fac_d4, 1.0, v_d6) {
+		bad_d6.destroy()
+		assert false
+	} else {
+		expect_chol_err(err, err_not_psd)
+	}
+
+	// Adv-R3 #5: H = 2^108, A = [[9,3,0,0],[3,2,1,0],[0,1,2,0],[0,0,0,H^2]],
+	// b = 1/3, v = [1, b, nextafter(-b*2^-54, 0), H/2], alpha = 1.
+	// Exact q_2 = (4/3)*2^-108 -> downdated L'[3, 2] == -0.75 (DD without per-component err_q check gave -0.5625).
+	h108 := math.ldexp(1.0, 108)
+	b_third := 1.0 / 3.0
+	a_r5 := [
+		9.0,
+		3.0,
+		0.0,
+		0.0,
+		3.0,
+		2.0,
+		1.0,
+		0.0,
+		0.0,
+		1.0,
+		2.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		h108 * h108,
+	]
+	v_r5 := [1.0, b_third, math.nextafter(-b_third * math.ldexp(1.0, -54), 0.0), 0.5 * h108]
+	defer {
+		unsafe {
+			a_r5.free()
+			v_r5.free()
+		}
+	}
+	mut cov_r5 := new_covariance(4, a_r5, exact_cfg)!
+	defer {
+		cov_r5.destroy()
+	}
+	mut fac_r5 := cholesky_from_covariance(cov_r5)!
+	defer {
+		fac_r5.destroy()
+	}
+	mut fac_r5_dn := cholesky_rank1_downdate(fac_r5, 1.0, v_r5)!
+	defer {
+		fac_r5_dn.destroy()
+	}
+	assert math.abs(fac_r5_dn.at(3, 2)! - (-0.75)) < 1e-12
+
+	// Adv-R3 #7: T = 2^27, A = [[1, T-1, T+1], [T-1, 2T^2-2T, -1], [T+1, -1, 3T^2+2T]].
+	// Exact factor dot product at [1, 2] is (T-1)*(T+1) - T^2 == -1; to_covariance must reconstruct -1.0 (not 0.0).
+	t27 := math.ldexp(1.0, 27)
+	a_r7 := [
+		1.0,
+		t27 - 1.0,
+		t27 + 1.0,
+		t27 - 1.0,
+		2.0 * t27 * t27 - 2.0 * t27,
+		-1.0,
+		t27 + 1.0,
+		-1.0,
+		3.0 * t27 * t27 + 2.0 * t27,
+	]
+	defer {
+		unsafe { a_r7.free() }
+	}
+	mut cov_r7 := new_covariance(3, a_r7, exact_cfg)!
+	defer {
+		cov_r7.destroy()
+	}
+	mut fac_r7 := cholesky_from_covariance(cov_r7)!
+	defer {
+		fac_r7.destroy()
+	}
+	mut rec_r7 := fac_r7.to_covariance(exact_cfg)!
+	defer {
+		rec_r7.destroy()
+	}
+	assert rec_r7.at(1, 2)! == -1.0
+}

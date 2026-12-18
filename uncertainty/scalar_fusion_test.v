@@ -484,3 +484,165 @@ fn test_scalar_fusion_batch_multiprecision_decimal_oracle_vectors() ! {
 	assert math.f64_bits(mz1) == math.f64_bits(0.0)
 	assert math.f64_bits(mz2) == math.f64_bits(0.0)
 }
+
+fn test_polish_cross_mantissa_exact_cancellation() ! {
+	// Adv-R7 HIGH #1: distinct odd mantissas [3, 9, 15] with 1/9 + 36/81 - 125/225 == 0
+	// scaled by 2^900 must cancel to exact +0.0 (not DD residual -2.036e239) across all splits.
+	s900 := math.ldexp(1.0, 900)
+	cm_m := [s900, 36.0 * s900, -125.0 * s900]
+	cm_s := [3.0, 9.0, 15.0]
+	defer {
+		unsafe {
+			cm_m.free()
+			cm_s.free()
+		}
+	}
+	m_cm, s_cm := fuse_scalar_gaussian_batch(cm_m, cm_s)!
+	assert math.f64_bits(m_cm) == math.f64_bits(0.0)
+	exp_std := 1.0 / math.sqrt(1.0 / 9.0 + 1.0 / 81.0 + 1.0 / 225.0)
+	assert math.abs(s_cm - exp_std) < 1e-14
+	mut cp0 := reduce_scalar_gaussian_partition(cm_m[0..1], cm_s[0..1], 0)!
+	defer {
+		cp0.destroy()
+	}
+	mut cp1 := reduce_scalar_gaussian_partition(cm_m[1..3], cm_s[1..3], 1)!
+	defer {
+		cp1.destroy()
+	}
+	mut cparts := [cp0, cp1]
+	defer {
+		unsafe { cparts.free() }
+	}
+	m_cm_p, s_cm_p := finalize_scalar_gaussian_partitions(cparts)!
+	assert math.f64_bits(m_cm_p) == math.f64_bits(m_cm)
+	assert math.f64_bits(s_cm_p) == math.f64_bits(s_cm)
+
+	// Non-zero tiny surviving residual alongside exact cross-mantissa cancellation:
+	// sum x_i/sigma_i^2 = 1.0, sum 1/sigma_i^2 = 1 + 1/9 + 1/81 + 1/225 = 2284/2025.
+	cm4_m := [s900, 36.0 * s900, -125.0 * s900, 1.0]
+	cm4_s := [3.0, 9.0, 15.0, 1.0]
+	defer {
+		unsafe {
+			cm4_m.free()
+			cm4_s.free()
+		}
+	}
+	m_cm4, _ := fuse_scalar_gaussian_batch(cm4_m, cm4_s)!
+	exp_m4 := 2025.0 / 2284.0
+	assert math.abs(m_cm4 - exp_m4) < 1e-15
+
+	// Adv-R1 #5: exact midpoint tie after 31-bit cross-mantissa cancellation:
+	// [2^31, -19327352821, 11*2^-53] with sigmas [1, 3, 3] -> exact mean 1 + 2^-53 -> ties-to-even 1.0.
+	tie_m := [2147483648.0, -19327352821.0, 11.0 * math.ldexp(1.0, -53)]
+	tie_s := [1.0, 3.0, 3.0]
+	defer {
+		unsafe {
+			tie_m.free()
+			tie_s.free()
+		}
+	}
+	m_tie, _ := fuse_scalar_gaussian_batch(tie_m, tie_s)!
+	assert math.f64_bits(m_tie) == math.f64_bits(1.0)
+
+	// Rev-R1 M1: large-G (N=2048) distinct 53-bit odd mantissas with ~37-bit cancellation must
+	// resolve in O(G) Stage-2 318-bit refinement without PsdBigInt quadratic blowup and match splits.
+	n_lg := 2048
+	mut lg_m := []f64{len: n_lg, cap: n_lg}
+	mut lg_s := []f64{len: n_lg, cap: n_lg}
+	defer {
+		unsafe {
+			lg_m.free()
+			lg_s.free()
+		}
+	}
+	u52 := math.ldexp(1.0, -52)
+	for j := 0; j < n_lg / 2; j++ {
+		k := 4 * j + 1
+		lg_m[2 * j] = 1.0
+		lg_m[2 * j + 1] = -1.0
+		lg_s[2 * j] = 1.0 + f64(k) * u52
+		lg_s[2 * j + 1] = 1.0 + f64(k + 2) * u52
+	}
+	m_lg, s_lg := fuse_scalar_gaussian_batch(lg_m, lg_s)!
+	assert math.is_finite(m_lg) && m_lg > 0.0 && math.is_finite(s_lg) && s_lg > 0.0
+	mut lgp0 := reduce_scalar_gaussian_partition(lg_m[0..777], lg_s[0..777], 0)!
+	defer {
+		lgp0.destroy()
+	}
+	mut lgp1 := reduce_scalar_gaussian_partition(lg_m[777..n_lg], lg_s[777..n_lg], 777)!
+	defer {
+		lgp1.destroy()
+	}
+	mut lgparts := [lgp0, lgp1]
+	defer {
+		unsafe { lgparts.free() }
+	}
+	m_lg_p, s_lg_p := finalize_scalar_gaussian_partitions(lgparts)!
+	assert math.f64_bits(m_lg_p) == math.f64_bits(m_lg)
+	assert math.f64_bits(s_lg_p) == math.f64_bits(s_lg)
+
+	// Rev-R2 MEDIUM-2: 1024 paired samples (1, m) and (-9, 3*m) for odd m not divisible by 3.
+	// Exact reduced-denominator dedup collapses +1/m^2 + (-1/m^2) == 0 in O(G log G) -> exact +0.0,
+	// and preserves a 1e-80 surviving residual without quadratic denominator blowup.
+	n_z := 1024
+	mut z_m := []f64{len: n_z, cap: n_z}
+	mut z_s := []f64{len: n_z, cap: n_z}
+	defer {
+		unsafe {
+			z_m.free()
+			z_s.free()
+		}
+	}
+	mut cur_m := 1
+	for j := 0; j < n_z / 2; j++ {
+		for cur_m % 3 == 0 {
+			cur_m += 2
+		}
+		z_m[2 * j] = 1.0
+		z_s[2 * j] = f64(cur_m)
+		z_m[2 * j + 1] = -9.0
+		z_s[2 * j + 1] = f64(3 * cur_m)
+		cur_m += 2
+	}
+	m_zero, _ := fuse_scalar_gaussian_batch(z_m, z_s)!
+	assert math.f64_bits(m_zero) == math.f64_bits(0.0)
+
+	mut z_res_m := []f64{len: n_z + 1, cap: n_z + 1}
+	mut z_res_s := []f64{len: n_z + 1, cap: n_z + 1}
+	defer {
+		unsafe {
+			z_res_m.free()
+			z_res_s.free()
+		}
+	}
+	for i := 0; i < n_z; i++ {
+		z_res_m[i] = z_m[i]
+		z_res_s[i] = z_s[i]
+	}
+	z_res_m[n_z] = 1e-80
+	z_res_s[n_z] = 1.0
+	m_zres, _ := fuse_scalar_gaussian_batch(z_res_m, z_res_s)!
+	assert math.is_finite(m_zres) && m_zres > 0.0 && m_zres < 1e-80
+
+	// Adv-R2 #6: 1024 paired samples [1, 1 + 2^-52] with distinct odd mantissas 1 + (2j+1)*2^-52.
+	// Exact mean is 1 + 2^-53 (exact midpoint tie -> ties-to-even 1.0), certified in O(G) via
+	// groupwise linear-combination signs without multiplying denominators.
+	n_tie := 1024
+	mut mt_m := []f64{len: n_tie, cap: n_tie}
+	mut mt_s := []f64{len: n_tie, cap: n_tie}
+	defer {
+		unsafe {
+			mt_m.free()
+			mt_s.free()
+		}
+	}
+	for j := 0; j < n_tie / 2; j++ {
+		sig := 1.0 + f64(2 * j + 1) * u52
+		mt_m[2 * j] = 1.0
+		mt_s[2 * j] = sig
+		mt_m[2 * j + 1] = 1.0 + u52
+		mt_s[2 * j + 1] = sig
+	}
+	m_mtie, _ := fuse_scalar_gaussian_batch(mt_m, mt_s)!
+	assert math.f64_bits(m_mtie) == math.f64_bits(1.0)
+}
