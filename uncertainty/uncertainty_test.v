@@ -1427,3 +1427,390 @@ fn test_hardening_round6_and_round7_psd_and_strict_pd() ! {
 	mut c64_a63 := new_covariance(64, m64_a63, exact_cfg)!
 	c64_a63.destroy()
 }
+
+fn test_polish_subnormal_cholesky_mahalanobis() ! {
+	// Adv-R7 HIGH #2: u = 2^-1074, cov = u * [[2, 1], [1, 1]], residual = [0, 2^-537].
+	// Unscaled f64 Cholesky underflowed L[1,0]^2 = 2^-1075 -> 0.0 giving mahalanobis_sq = 1.0
+	// instead of exact 2.0.
+	u := math.f64_from_bits(u64(1))
+	mat := [2.0 * u, u, u, u]
+	res := [0.0, math.ldexp(1.0, -537)]
+	defer {
+		unsafe {
+			mat.free()
+			res.free()
+		}
+	}
+	mut cov := new_covariance(2, mat, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov.destroy()
+	}
+	d2 := cov.mahalanobis_sq(res)!
+	assert math.abs(d2 - 2.0) < 1e-12
+	d := cov.mahalanobis(res)!
+	assert math.abs(d - math.sqrt(2.0)) < 1e-12
+	mut fac := cholesky_from_covariance(cov)!
+	defer {
+		fac.destroy()
+	}
+	d2_fac := fac.mahalanobis_sq(res)!
+	assert math.abs(d2_fac - 2.0) < 1e-12
+}
+
+fn test_polish_dd_pivot_amplification_6x6_bidiagonal() ! {
+	// Adv-R7 HIGH #3: A = 6 * B * B^T where B is 6x6 unit lower bidiagonal with subdiag 65536
+	// and residual e_6 = [0,0,0,0,0,1]. 106-bit DD Cholesky amplified pivot error to L[5,5]~=160529
+	// giving mahalanobis_sq ~= 3.88e-11 instead of exact 1/6.
+	n := 6
+	s := 65536.0
+	mut a := []f64{len: n * n, cap: n * n}
+	mut e6 := []f64{len: n, cap: n}
+	defer {
+		unsafe {
+			a.free()
+			e6.free()
+		}
+	}
+	a[0] = 6.0
+	for i := 1; i < n; i++ {
+		a[i * n + i] = 6.0 * (s * s + 1.0)
+		a[i * n + (i - 1)] = 6.0 * s
+		a[(i - 1) * n + i] = 6.0 * s
+	}
+	e6[n - 1] = 1.0
+	mut cov := new_covariance(n, a, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov.destroy()
+	}
+	exp_sixth := 1.0 / 6.0
+	d2 := cov.mahalanobis_sq(e6)!
+	assert math.abs(d2 - exp_sixth) < 1e-12
+	d := cov.mahalanobis(e6)!
+	assert math.abs(d - math.sqrt(exp_sixth)) < 1e-12
+	mut fac := cholesky_from_covariance(cov)!
+	defer {
+		fac.destroy()
+	}
+	assert math.abs(fac.at(n - 1, n - 1)! - math.sqrt(6.0)) < 1e-12
+	d2_fac := fac.mahalanobis_sq(e6)!
+	assert math.abs(d2_fac - exp_sixth) < 1e-12
+
+	// Non-power-of-2 subdiagonal s2 = 65537 with cancelling residual r = B * e_1 = [1, 65537, 0, ...]
+	s2 := 65537.0
+	mut a2 := []f64{len: n * n, cap: n * n}
+	mut r2 := []f64{len: n, cap: n}
+	defer {
+		unsafe {
+			a2.free()
+			r2.free()
+		}
+	}
+	a2[0] = 6.0
+	for i := 1; i < n; i++ {
+		a2[i * n + i] = 6.0 * (s2 * s2 + 1.0)
+		a2[i * n + (i - 1)] = 6.0 * s2
+		a2[(i - 1) * n + i] = 6.0 * s2
+	}
+	r2[0] = 1.0
+	r2[1] = s2
+	mut cov2 := new_covariance(n, a2, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov2.destroy()
+	}
+	d2_r2 := cov2.mahalanobis_sq(r2)!
+	assert math.abs(d2_r2 - exp_sixth) < 1e-15
+
+	// Adv-R1 #1 & Rev-R1 M3: CholeskyFactor from Bareiss-escalated covariance must agree
+	// bit-for-bit with Covariance on both cancelling residuals (B * e_1) and range residuals (A[:,3]).
+	mut fac2 := cholesky_from_covariance(cov2)!
+	defer {
+		fac2.destroy()
+	}
+	d2_fac2_r2 := fac2.mahalanobis_sq(r2)!
+	assert math.f64_bits(d2_fac2_r2) == math.f64_bits(d2_r2)
+	mut col3 := []f64{len: n, cap: n}
+	defer {
+		unsafe { col3.free() }
+	}
+	for i := 0; i < n; i++ {
+		col3[i] = a2[i * n + 3]
+	}
+	d2_cov2_col3 := cov2.mahalanobis_sq(col3)!
+	d2_fac2_col3 := fac2.mahalanobis_sq(col3)!
+	assert math.abs(d2_cov2_col3 - a2[3 * n + 3]) / a2[3 * n + 3] < 1e-15
+	assert math.f64_bits(d2_fac2_col3) == math.f64_bits(d2_cov2_col3)
+
+	// Rev-R1 M3 counterexample 2: n=12, subdiag 255, r = A[:,4] -> exact A[4,4] = 390156 on both paths.
+	n12 := 12
+	s12 := 255.0
+	mut a12 := []f64{len: n12 * n12, cap: n12 * n12}
+	mut col4 := []f64{len: n12, cap: n12}
+	defer {
+		unsafe {
+			a12.free()
+			col4.free()
+		}
+	}
+	a12[0] = 6.0
+	for i := 1; i < n12; i++ {
+		a12[i * n12 + i] = 6.0 * (s12 * s12 + 1.0)
+		a12[i * n12 + (i - 1)] = 6.0 * s12
+		a12[(i - 1) * n12 + i] = 6.0 * s12
+	}
+	for i := 0; i < n12; i++ {
+		col4[i] = a12[i * n12 + 4]
+	}
+	mut cov12 := new_covariance(n12, a12, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov12.destroy()
+	}
+	mut fac12 := cholesky_from_covariance(cov12)!
+	defer {
+		fac12.destroy()
+	}
+	d2_c12 := cov12.mahalanobis_sq(col4)!
+	d2_f12 := fac12.mahalanobis_sq(col4)!
+	assert math.abs(d2_c12 - a12[4 * n12 + 4]) / a12[4 * n12 + 4] < 1e-15
+	assert math.f64_bits(d2_f12) == math.f64_bits(d2_c12)
+
+	// Adv-R1 #2: 3x3 A = [[6, 1980, 0], [1980, 653406, 1980], [0, 1980, 653406]], r = [0, 0, 1].
+	// Fast binary64 Cholesky passed Rump but lost 10 bits of pivot accuracy (0.16666737 vs 1/6).
+	a3 := [6.0, 1980.0, 0.0, 1980.0, 653406.0, 1980.0, 0.0, 1980.0, 653406.0]
+	r3 := [0.0, 0.0, 1.0]
+	defer {
+		unsafe {
+			a3.free()
+			r3.free()
+		}
+	}
+	mut cov3 := new_covariance(3, a3, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov3.destroy()
+	}
+	d2_3 := cov3.mahalanobis_sq(r3)!
+	assert math.abs(d2_3 - exp_sixth) < 1e-15
+
+	// Adv-R2 #5: [[2, 1], [1, 1]] has exact second Schur complement 0.5, so
+	// is_positive_definite(0.5) MUST be false (strict > tol), while nextafter(0.5, 0.0) is true.
+	check_exact_tol_boundary_2x2()!
+
+	// Rev-R2 HIGH-2: well-conditioned AR(1) rho=0.9 n=64 (cond ~= 361) must stay on fast path
+	// and agree closely between Covariance and CholeskyFactor Mahalanobis solves.
+	n64 := 64
+	mut ar := []f64{len: n64 * n64, cap: n64 * n64}
+	mut r64 := []f64{len: n64, cap: n64}
+	defer {
+		unsafe {
+			ar.free()
+			r64.free()
+		}
+	}
+	for i := 0; i < n64; i++ {
+		r64[i] = if i % 2 == 0 { 1.0 } else { -0.5 }
+		for j := 0; j < n64; j++ {
+			diff := if i >= j { i - j } else { j - i }
+			ar[i * n64 + j] = math.pow(0.9, f64(diff))
+		}
+	}
+	mut cov_ar := new_covariance(n64, ar, CovarianceConfig{
+		sym_tol: 1e-12
+		psd_tol: 0.0
+	})!
+	defer {
+		cov_ar.destroy()
+	}
+	mut fac_ar := cholesky_from_covariance(cov_ar)!
+	defer {
+		fac_ar.destroy()
+	}
+	d2_ar_c := cov_ar.mahalanobis_sq(r64)!
+	d2_ar_f := fac_ar.mahalanobis_sq(r64)!
+	assert math.abs(d2_ar_c - d2_ar_f) / d2_ar_c < 1e-12
+}
+
+fn check_exact_tol_boundary_2x2() ! {
+	mat2 := [2.0, 1.0, 1.0, 1.0]
+	defer {
+		unsafe { mat2.free() }
+	}
+	mut cov2 := new_covariance(2, mat2, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov2.destroy()
+	}
+	check_pd_tol_verdict(cov2, 0.5, false)!
+	check_pd_tol_verdict(cov2, math.nextafter(0.5, 0.0), true)!
+	check_pd_tol_verdict(cov2, math.nextafter(0.5, 1.0), false)!
+
+	// Adv-R3 #2: 5x5 A = 7 * B * B^T (unit lower bidiagonal, subdiag 65537).
+	// Every exact Schur pivot is 7 (smallest relative pivot 2.33e-10 > chol_cancel_eps).
+	// DD pivot noise must escalate to Bareiss before rejecting -> is_positive_definite(0) == true.
+	n5 := 5
+	s5 := 65537.0
+	mut a5 := []f64{len: n5 * n5, cap: n5 * n5}
+	defer {
+		unsafe { a5.free() }
+	}
+	a5[0] = 7.0
+	for i := 1; i < n5; i++ {
+		a5[i * n5 + i] = 7.0 * (s5 * s5 + 1.0)
+		a5[i * n5 + (i - 1)] = 7.0 * s5
+		a5[(i - 1) * n5 + i] = 7.0 * s5
+	}
+	mut cov5 := new_covariance(n5, a5, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov5.destroy()
+	}
+	check_pd_tol_verdict(cov5, 0.0, true)!
+	mut fac5 := cholesky_from_covariance(cov5)!
+	defer {
+		fac5.destroy()
+	}
+	assert math.abs(fac5.at(n5 - 1, n5 - 1)! - math.sqrt(7.0)) < 1e-12
+
+	// Adv-R3 #3: 7x7 A = [[4*I_6, c], [c^T, 1.5 + 2^-52]] with c = [1, 1, 2^-26, 2^-26, 2^-26, 2^-26].
+	// Exact last Schur pivot is 1.5 + 2^-52 - (0.25 + 0.25 + 4*2^-54) == 1.0,
+	// so is_positive_definite(1.0) MUST be false (strict > tol).
+	n7 := 7
+	mut a7 := []f64{len: n7 * n7, cap: n7 * n7}
+	defer {
+		unsafe { a7.free() }
+	}
+	c7 := [1.0, 1.0, math.ldexp(1.0, -26), math.ldexp(1.0, -26), math.ldexp(1.0, -26),
+		math.ldexp(1.0, -26)]
+	defer {
+		unsafe { c7.free() }
+	}
+	for i := 0; i < 6; i++ {
+		a7[i * n7 + i] = 4.0
+		a7[i * n7 + 6] = c7[i]
+		a7[6 * n7 + i] = c7[i]
+	}
+	a7[6 * n7 + 6] = 1.5 + math.ldexp(1.0, -52)
+	mut cov7 := new_covariance(n7, a7, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov7.destroy()
+	}
+	check_pd_tol_verdict(cov7, 1.0, false)!
+	check_pd_tol_verdict(cov7, math.nextafter(1.0, 0.0), true)!
+}
+
+fn check_pd_tol_verdict(cov Covariance, tol f64, expected bool) ! {
+	got := cov.is_positive_definite(tol)!
+	assert got == expected
+}
+
+fn check_singular_64_cov(cov Covariance) ! {
+	assert cov.dim() == 64
+	pd := cov.is_positive_definite(0.0)!
+	assert !pd
+}
+
+fn test_polish_psd_nullspace_support_13x13_in_64x64() ! {
+	// Adv-R7 MEDIUM #5: connected 64x64 PSD matrix with singular 13x13 leading block
+	// H * [[I_12, c], [c^T, c^T c]] (H = 2^975, u = 2^-1074, c_i = 1000003 + 2*i, i = 0..11)
+	// coupled to remaining 51 nodes by u while preserving A * [c, -1, 0..] == 0.
+	// Must be accepted cleanly without hitting >12s full-64x64 Bareiss cliff.
+	n := 64
+	h := math.ldexp(1.0, 975)
+	u := math.f64_from_bits(u64(1))
+	mut m := []f64{len: n * n, cap: n * n}
+	defer {
+		unsafe { m.free() }
+	}
+	mut c_sq_sum := 0.0
+	for i := 0; i < 12; i++ {
+		ci := f64(1000003 + 2 * i)
+		m[i * n + i] = h
+		m[i * n + 12] = h * ci
+		m[12 * n + i] = h * ci
+		c_sq_sum += ci * ci
+	}
+	m[12 * n + 12] = h * c_sq_sum
+	// Couple remaining 51 nodes to the 13x13 block via u while keeping nullspace exact:
+	// c_0 * u - 1 * (c_0 * u) == 0 on every row r >= 13.
+	c0 := 1000003.0
+	for r := 13; r < n; r++ {
+		m[r * n + r] = 2.0 * h
+		m[r * n + 0] = u
+		m[0 * n + r] = u
+		m[r * n + 12] = c0 * u
+		m[12 * n + r] = c0 * u
+		for j := r + 1; j < n; j++ {
+			m[r * n + j] = h
+			m[j * n + r] = h
+		}
+	}
+	mut cov := new_covariance(n, m, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov.destroy()
+	}
+	check_singular_64_cov(cov)!
+
+	// Exercise exact_nullspace_support_bi directly at support size 13 (> 12) with prime
+	// denominator p = 70_000_001 > 2^26 (bypassing both min-entry integer snap and CF snap):
+	// core = H * [[p^2 * I_12, p * c], [p * c^T, c^T c]] with nullvector [c_0..c_11, -p].
+	p := 70000001.0
+	h_p := math.ldexp(1.0, 960)
+	mut m2 := []f64{len: n * n, cap: n * n}
+	defer {
+		unsafe { m2.free() }
+	}
+	mut c2_sq := 0.0
+	for i := 0; i < 12; i++ {
+		ci := f64(25000009 + 2 * i)
+		m2[i * n + i] = h_p * (p * p)
+		m2[i * n + 12] = h_p * (p * ci)
+		m2[12 * n + i] = h_p * (p * ci)
+		c2_sq += ci * ci
+	}
+	m2[12 * n + 12] = h_p * c2_sq
+	// Preserve exact nullspace A * [c_0..c_11, -p, 0..] == 0 with subnormal cross-coupling:
+	// row r >= 13 has m2[r, 0] = p * u, m2[r, 12] = c_0 * u -> c_0 * (p * u) - p * (c_0 * u) == 0.
+	c2_0 := 25000009.0
+	for r := 13; r < n; r++ {
+		m2[r * n + r] = 2.0 * h_p * (p * p)
+		m2[r * n + 0] = p * u
+		m2[0 * n + r] = p * u
+		m2[r * n + 12] = c2_0 * u
+		m2[12 * n + r] = c2_0 * u
+		for j := r + 1; j < n; j++ {
+			m2[r * n + j] = h_p * (p * p)
+			m2[j * n + r] = h_p * (p * p)
+		}
+	}
+	mut cov2 := new_covariance(n, m2, CovarianceConfig{
+		sym_tol: 0.0
+		psd_tol: 0.0
+	})!
+	defer {
+		cov2.destroy()
+	}
+	check_singular_64_cov(cov2)!
+}

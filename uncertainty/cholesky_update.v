@@ -18,7 +18,63 @@ pub struct CholeskyFactor {
 	n     int
 	valid bool
 mut:
-	data []f64
+	data        []f64
+	exact_p_bi  []PsdBigInt // non-empty only when exact Bareiss was required for an ill-conditioned covariance
+	exact_p_exp []int
+}
+
+struct ExactPbiMat {
+mut:
+	bi  []PsdBigInt
+	exp []int
+}
+
+fn exact_pbi_from_f64_mat(mat []f64) ExactPbiMat {
+	mut bi := []PsdBigInt{len: mat.len, cap: mat.len}
+	mut exp := []int{len: mat.len, cap: mat.len}
+	for i := 0; i < mat.len; i++ {
+		neg, mant, e := f64_exact_dyadic(mat[i])
+		if mant != 0 {
+			bi[i] = psd_bi_from_u64(mant, neg)
+			exp[i] = e
+		}
+	}
+	return ExactPbiMat{
+		bi:  bi
+		exp: exp
+	}
+}
+
+fn exact_pbi_clone(src_bi []PsdBigInt, src_exp []int) ExactPbiMat {
+	if src_bi.len == 0 {
+		return ExactPbiMat{}
+	}
+	mut bi := []PsdBigInt{len: src_bi.len, cap: src_bi.len}
+	mut exp := []int{len: src_exp.len, cap: src_exp.len}
+	for i := 0; i < src_bi.len; i++ {
+		if src_bi[i].limbs.len > 0 {
+			bi[i] = src_bi[i].clone()
+		}
+		exp[i] = src_exp[i]
+	}
+	return ExactPbiMat{
+		bi:  bi
+		exp: exp
+	}
+}
+
+fn exact_pbi_free_slices(mut bi []PsdBigInt, mut exp []int) {
+	for i := 0; i < bi.len; i++ {
+		bi[i].destroy()
+	}
+	if bi.cap > 0 {
+		unsafe { bi.free() }
+	}
+	if exp.cap > 0 {
+		unsafe { exp.free() }
+	}
+	bi = []PsdBigInt{}
+	exp = []int{}
 }
 
 @[inline]
@@ -56,17 +112,23 @@ pub fn cholesky_from_covariance(cov Covariance) !CholeskyFactor {
 			unsafe { l.free() }
 		}
 	}
-	cholesky_factorize(cov.data, n, 0.0, mut l)!
+	mode := cholesky_factorize_ex(cov.data, n, 0.0, mut l)!
 	for i := 0; i < l.len; i++ {
 		if l[i] == 0.0 {
 			l[i] = 0.0
 		}
 	}
+	mut ep := ExactPbiMat{}
+	if mode == 1 {
+		ep = exact_pbi_from_f64_mat(cov.data)
+	}
 	ok = true
 	return CholeskyFactor{
-		n:     n
-		valid: true
-		data:  l
+		n:           n
+		valid:       true
+		data:        l
+		exact_p_bi:  ep.bi
+		exact_p_exp: ep.exp
 	}
 }
 
@@ -109,7 +171,8 @@ pub fn (f CholeskyFactor) copy_into(mut dst []f64) !int {
 }
 
 // to_covariance reconstructs the symmetric PSD Covariance P = L * L^T via compensated
-// summation and validates it under cfg. Does not mutate f.
+// summation (with exponent-separated 106-bit CholDD fallback on subnormal/extreme products)
+// and validates it under cfg. Does not mutate f.
 pub fn (f CholeskyFactor) to_covariance(cfg CovarianceConfig) !Covariance {
 	if !f.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized Cholesky factor')
@@ -120,28 +183,187 @@ pub fn (f CholeskyFactor) to_covariance(cfg CovarianceConfig) !Covariance {
 	defer {
 		unsafe { mat.free() }
 	}
+	if f.exact_p_bi.len == n * n {
+		for i := 0; i < n; i++ {
+			for j := i; j < n; j++ {
+				idx := i * n + j
+				val := chol_dd_to_f64_exact(psd_bi_to_chol_dd(f.exact_p_bi[idx], f.exact_p_exp[idx]))
+				if !math.is_finite(val) {
+					return errors.new_literal(err_overflow, .invalid_input, 'overflow reconstructing covariance from Cholesky factor')
+				}
+				norm_val := if val == 0.0 { 0.0 } else { val }
+				mat[idx] = norm_val
+				mat[j * n + i] = norm_val
+			}
+		}
+		return new_covariance(n, mat, cfg)
+	}
 	for i := 0; i < n; i++ {
 		for j := i; j < n; j++ {
 			mut acc := new_acc_wrapped()!
+			mut needs_dd := false
+			mut abs_sum := 0.0
 			for k := 0; k <= i; k++ {
-				prod := f.data[i * n + k] * f.data[j * n + k]
-				if !math.is_finite(prod) {
-					return errors.new_literal(err_overflow, .invalid_input, 'overflow reconstructing covariance from Cholesky factor')
+				lik := f.data[i * n + k]
+				ljk := f.data[j * n + k]
+				prod := lik * ljk
+				if lik != 0.0 && ljk != 0.0 && (math.abs(prod) < 1e-290 || !math.is_finite(prod)) {
+					needs_dd = true
+					break
 				}
+				abs_sum += math.abs(prod)
 				acc.add(prod) or {
 					errors.destroy_error(err)
-					return errors.new_literal(err_overflow, .invalid_input, 'overflow reconstructing covariance from Cholesky factor')
+					needs_dd = true
+					break
+				}
+				prod_err := math.fma(lik, ljk, -prod)
+				if prod_err != 0.0 {
+					if !math.is_finite(prod_err) {
+						needs_dd = true
+						break
+					}
+					acc.add(prod_err) or {
+						errors.destroy_error(err)
+						needs_dd = true
+						break
+					}
 				}
 			}
-			val := acc.sum() or {
-				errors.destroy_error(err)
-				return errors.new_literal(err_overflow, .invalid_input, 'overflow reconstructing covariance from Cholesky factor')
+			mut val := 0.0
+			if !needs_dd {
+				val = acc.sum() or {
+					errors.destroy_error(err)
+					needs_dd = true
+					0.0
+				}
+				if !needs_dd && (!math.is_finite(abs_sum)
+					|| (abs_sum > 0.0 && math.abs(val) < 1e-6 * abs_sum)) {
+					needs_dd = true
+				}
+			}
+			if needs_dd {
+				// Exact non-overlapping Shewchuk expansion preserves arbitrarily wide
+				// exponent spans (>110 bits) across cancelling terms and subnormal products.
+				mut buf := [chol_max_exp_buf]CholTerm{}
+				mut bn := 0
+				for k := 0; k <= i; k++ {
+					lik := f.data[i * n + k]
+					ljk := f.data[j * n + k]
+					if lik == 0.0 || ljk == 0.0 {
+						continue
+					}
+					p_hi, p_lo := chol_prod_terms(lik, ljk, 0)
+					adds := [p_lo, p_hi]!
+					for t in adds {
+						if t.m == 0.0 {
+							continue
+						}
+						mut cur := t
+						mut out := 0
+						for idx := 0; idx < bn; idx++ {
+							hi, lo := chol_term_two_sum(cur, buf[idx])
+							if lo.m != 0.0 {
+								buf[out] = lo
+								out++
+							}
+							cur = hi
+						}
+						if cur.m != 0.0 {
+							buf[out] = cur
+							out++
+						}
+						bn = out
+						if bn >= chol_compress_trigger {
+							mut cq := buf[bn - 1]
+							mut bottom := bn - 1
+							for idx := bn - 2; idx >= 0; idx-- {
+								hi, lo := chol_term_two_sum(cq, buf[idx])
+								if lo.m != 0.0 {
+									buf[bottom] = hi
+									bottom--
+									cq = lo
+								} else {
+									cq = hi
+								}
+							}
+							buf[bottom] = cq
+							mut top := 0
+							for idx := bottom + 1; idx < bn; idx++ {
+								hi, lo := chol_term_two_sum(buf[idx], cq)
+								if lo.m != 0.0 {
+									buf[top] = lo
+									top++
+								}
+								cq = hi
+							}
+							if cq.m != 0.0 {
+								buf[top] = cq
+								top++
+							}
+							bn = top
+						}
+					}
+				}
+				if bn > 1 {
+					mut cq := buf[bn - 1]
+					mut bottom := bn - 1
+					for idx := bn - 2; idx >= 0; idx-- {
+						hi, lo := chol_term_two_sum(cq, buf[idx])
+						if lo.m != 0.0 {
+							buf[bottom] = hi
+							bottom--
+							cq = lo
+						} else {
+							cq = hi
+						}
+					}
+					buf[bottom] = cq
+					mut top := 0
+					for idx := bottom + 1; idx < bn; idx++ {
+						hi, lo := chol_term_two_sum(buf[idx], cq)
+						if lo.m != 0.0 {
+							buf[top] = lo
+							top++
+						}
+						cq = hi
+					}
+					if cq.m != 0.0 {
+						buf[top] = cq
+						top++
+					}
+					bn = top
+				}
+				val = 0.0
+				if bn > 0 {
+					mut sum_dd := CholDD{
+						hi:  buf[bn - 1].m
+						lo:  0.0
+						exp: buf[bn - 1].exp
+					}
+					if bn >= 2 && sum_dd.exp - buf[bn - 2].exp <= 115 {
+						sum_dd = chol_dd_add(sum_dd, CholDD{
+							hi:  buf[bn - 2].m
+							lo:  0.0
+							exp: buf[bn - 2].exp
+						})
+					}
+					if bn >= 3 && sum_dd.exp - buf[bn - 3].exp <= 115 {
+						sum_dd = chol_dd_add(sum_dd, CholDD{
+							hi:  buf[bn - 3].m
+							lo:  0.0
+							exp: buf[bn - 3].exp
+						})
+					}
+					val = chol_dd_to_f64_exact(sum_dd)
+				}
 			}
 			if !math.is_finite(val) {
 				return errors.new_literal(err_overflow, .invalid_input, 'overflow reconstructing covariance from Cholesky factor')
 			}
-			mat[i * n + j] = val
-			mat[j * n + i] = val
+			norm_val := if val == 0.0 { 0.0 } else { val }
+			mat[i * n + j] = norm_val
+			mat[j * n + i] = norm_val
 		}
 	}
 	return new_covariance(n, mat, cfg)
@@ -219,6 +441,14 @@ pub fn (f CholeskyFactor) mahalanobis_sq(residual []f64) !f64 {
 		}
 	}
 	n := f.n
+	if f.exact_p_bi.len == n * n {
+		q_sq := cholesky_bareiss_solve_pbi(f.exact_p_bi, f.exact_p_exp, n, residual)!
+		d2 := chol_dd_to_f64_exact(q_sq)
+		if !math.is_finite(d2) {
+			return errors.new_literal(err_overflow, .invalid_input, 'overflow during Mahalanobis squared norm')
+		}
+		return if d2 < 0.0 { 0.0 } else { d2 }
+	}
 	mut y := []f64{len: n, cap: n}
 	defer {
 		unsafe { y.free() }
@@ -256,6 +486,14 @@ pub fn (f CholeskyFactor) mahalanobis(residual []f64) !f64 {
 		}
 	}
 	n := f.n
+	if f.exact_p_bi.len == n * n {
+		q_sq := cholesky_bareiss_solve_pbi(f.exact_p_bi, f.exact_p_exp, n, residual)!
+		d := chol_dd_to_f64_exact(chol_dd_sqrt(q_sq))
+		if !math.is_finite(d) {
+			return errors.new_literal(err_overflow, .invalid_input, 'overflow during Mahalanobis norm')
+		}
+		return if d < 0.0 { 0.0 } else { d }
+	}
 	mut y := []f64{len: n, cap: n}
 	defer {
 		unsafe { y.free() }
@@ -288,10 +526,13 @@ pub fn (f CholeskyFactor) clone() CholeskyFactor {
 	for i := 0; i < f.data.len; i++ {
 		out[i] = f.data[i]
 	}
+	ep := exact_pbi_clone(f.exact_p_bi, f.exact_p_exp)
 	return CholeskyFactor{
-		n:     f.n
-		valid: true
-		data:  out
+		n:           f.n
+		valid:       true
+		data:        out
+		exact_p_bi:  ep.bi
+		exact_p_exp: ep.exp
 	}
 }
 
@@ -300,6 +541,7 @@ pub fn (mut f CholeskyFactor) destroy() {
 	if f.data.cap > 0 {
 		unsafe { f.data.free() }
 	}
+	exact_pbi_free_slices(mut f.exact_p_bi, mut f.exact_p_exp)
 	f = CholeskyFactor{}
 }
 
@@ -374,6 +616,11 @@ fn chol_dd_neg(a CholDD) CholDD {
 		lo:  -a.lo
 		exp: a.exp
 	}
+}
+
+@[inline]
+fn chol_dd_abs(a CholDD) CholDD {
+	return if a.hi < 0.0 { chol_dd_neg(a) } else { a }
 }
 
 @[inline]
@@ -577,10 +824,11 @@ fn chol_prod_terms(a f64, b f64, extra_exp int) (CholTerm, CholTerm) {
 
 struct ExactTriSolveResult {
 mut:
-	rho_sign int // -1 if 1 - alpha*||q||^2 < 0, 0 if == 0, +1 if > 0
-	rho_dd   CholDD
-	q_sq_dd  CholDD
-	q_dd     [max_covariance_dim]CholDD
+	rho_sign   int  // -1 if 1 - alpha*||q||^2 < 0, 0 if == 0, +1 if > 0
+	rho_gt_eps bool // true iff 1 - alpha*||q||^2 > chol_cancel_eps (exact PsdBigInt check)
+	rho_dd     CholDD
+	q_sq_dd    CholDD
+	q_dd       [max_covariance_dim]CholDD
 }
 
 // Exact arbitrary-precision rational lower-triangular solve L * q = v using PsdBigInt.
@@ -759,11 +1007,20 @@ fn cholesky_solve_exact_bi(l []f64, n int, v []f64, alpha f64, compute_rho bool)
 	}
 	if rho_num.limbs.len == 0 {
 		out.rho_sign = 0
+		out.rho_gt_eps = false
 		out.rho_dd = CholDD{}
 	} else {
 		out.rho_sign = if rho_num.neg { -1 } else { 1 }
 		out.rho_dd = chol_dd_div(psd_bi_to_chol_dd(rho_num, min_re), psd_bi_to_chol_dd(d2,
 			0))
+		if !rho_num.neg {
+			_, eps_mant, eps_exp := f64_exact_dyadic(chol_cancel_eps)
+			mut eps_bi := psd_bi_from_u64(eps_mant, false)
+			mut d2_eps := psd_bi_mul(d2, eps_bi)
+			eps_bi.destroy()
+			out.rho_gt_eps = psd_bi_cmp_scaled_pos(rho_num, min_re, d2_eps, eps_exp) > 0
+			d2_eps.destroy()
+		}
 	}
 	return out
 }
@@ -1030,15 +1287,12 @@ fn cholesky_forward_solve_dd_norm_sq(l []f64, n int, residual []f64) CholDD {
 	return ex.q_sq_dd
 }
 
-// Overflow-safe exact row cancellation check matching cholesky_factorize's chol_cancel_eps:
-// returns true if L[i,i]^2 <= chol_cancel_eps * (sum_{k=0..i} L[i,k]^2) with non-zero off-diagonal sum.
-// Uses direct division by max_abs (never 1.0/max_abs) so subnormal rows cannot overflow.
-fn row_violates_cancel_eps(l []f64, row_off int, i int, lii f64, max_abs f64) bool {
-	if i == 0 || lii <= 0.0 {
+// Overflow-safe row cancellation check matching cholesky_factorize's chol_cancel_eps
+// with a 1% boundary guard so disputed rows escalate to exact PsdBigInt verification.
+fn row_near_cancel_eps(l []f64, row_off int, i int, lii f64, max_abs f64) bool {
+	if i == 0 || max_abs == 0.0 || lii <= 0.0 {
 		return lii <= 0.0
 	}
-	// Since sum_{k=0..i} L[i,k]^2 <= 64 * max_abs^2, lii > 1e-5 * max_abs guarantees
-	// lii^2 / a_ii > 1e-10 / 64 > 1.5e-12 > chol_cancel_eps (1e-13).
 	if lii > 1e-5 * max_abs {
 		return false
 	}
@@ -1052,10 +1306,539 @@ fn row_violates_cancel_eps(l []f64, row_off int, i int, lii f64, max_abs f64) bo
 	}
 	ds := lii / max_abs
 	diag_sq := ds * ds
-	return diag_sq <= chol_cancel_eps * (off_sq + diag_sq)
+	return diag_sq <= (1.01 * chol_cancel_eps) * (off_sq + diag_sq)
 }
 
-fn compute_rank1_update_dd(n int, alpha f64, v []f64, mut l_out []f64) ! {
+struct ExactDetResult {
+mut:
+	det PsdBigInt
+	exp int
+}
+
+fn (mut d ExactDetResult) destroy() {
+	d.det.destroy()
+	d.exp = 0
+}
+
+// Exact determinant of a known strictly PD dyadic matrix P[i,j] = p_bi[i,j] * 2^{p_exp[i,j]}
+// via unpivoted Bareiss elimination: det(P) = p_{n-1} * 2^{n * min_exp - 2 * sum s_shift}.
+fn cholesky_bareiss_det_pbi(p_bi []PsdBigInt, p_exp []int, n int) ExactDetResult {
+	mut s_shift := [max_covariance_dim]int{}
+	mut sum_s := 0
+	for i := 0; i < n; i++ {
+		d_dd := psd_bi_to_chol_dd(p_bi[i * n + i], p_exp[i * n + i])
+		half_e := if d_dd.exp >= 0 { d_dd.exp / 2 } else { (d_dd.exp - 1) / 2 }
+		s_shift[i] = -half_e
+		sum_s += s_shift[i]
+	}
+	mut has_min := false
+	mut min_exp := 0
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if p_bi[i * n + j].limbs.len > 0 {
+				ex_s := p_exp[i * n + j] + s_shift[i] + s_shift[j]
+				if !has_min || ex_s < min_exp {
+					min_exp = ex_s
+					has_min = true
+				}
+			}
+		}
+	}
+	if !has_min {
+		return ExactDetResult{}
+	}
+	mut w := []PsdBigInt{len: n * n, cap: n * n}
+	defer {
+		for idx := 0; idx < w.len; idx++ {
+			w[idx].destroy()
+		}
+		unsafe { w.free() }
+	}
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if p_bi[i * n + j].limbs.len > 0 {
+				sh := (p_exp[i * n + j] + s_shift[i] + s_shift[j]) - min_exp
+				if sh > 0 {
+					sl := psd_bi_shl_limbs(p_bi[i * n + j].limbs, sh)
+					w[i * n + j] = PsdBigInt{
+						neg:   p_bi[i * n + j].neg
+						limbs: sl
+					}
+				} else {
+					w[i * n + j] = p_bi[i * n + j].clone()
+				}
+			}
+		}
+	}
+	mut p_prev := psd_bi_from_u64(1, false)
+	for k := 0; k < n; k++ {
+		p_k := w[k * n + k]
+		if p_k.neg || p_k.limbs.len == 0 {
+			p_prev.destroy()
+			return ExactDetResult{}
+		}
+		for i := k + 1; i < n; i++ {
+			wik := w[i * n + k]
+			for j := i; j < n; j++ {
+				wjk := w[j * n + k]
+				if wik.limbs.len == 0 && wjk.limbs.len == 0 && w[i * n + j].limbs.len == 0 {
+					continue
+				}
+				mut num := PsdBigInt{}
+				if wik.limbs.len == 0 || wjk.limbs.len == 0 {
+					num = psd_bi_mul(p_k, w[i * n + j])
+				} else {
+					mut t1 := psd_bi_mul(p_k, w[i * n + j])
+					mut t2 := psd_bi_mul(wik, wjk)
+					num = psd_bi_sub(t1, t2)
+					t1.destroy()
+					t2.destroy()
+				}
+				mut val := PsdBigInt{}
+				if k > 0 {
+					val = psd_bi_div_exact(num, p_prev)
+					num.destroy()
+				} else {
+					val = num
+				}
+				w[i * n + j].destroy()
+				w[i * n + j] = val
+				if j != i {
+					w[j * n + i].destroy()
+					w[j * n + i] = val.clone()
+				}
+			}
+		}
+		p_prev.destroy()
+		p_prev = w[k * n + k]
+		w[k * n + k] = PsdBigInt{}
+	}
+	return ExactDetResult{
+		det: p_prev
+		exp: n * min_exp - 2 * sum_s
+	}
+}
+
+// Shared exact unpivoted PsdBigInt Bareiss LDL^T engine for exact rank-1 updates/downdates.
+// Extracts L_out to 0.5 ULP with exact chol_cancel_eps and strict-PD classification, and
+// returns exact det(P) = det * 2^exp for global rho^2 = det(P_new) / det(P_old) checks.
+fn cholesky_bareiss_from_pbi(p_bi []PsdBigInt, p_exp []int, n int, is_downdate bool, mut l_out []f64) !ExactDetResult {
+	msg_not_psd := if is_downdate {
+		'Cholesky rank-1 downdate is not positive semi-definite'
+	} else {
+		'Cholesky rank-1 update is not positive semi-definite'
+	}
+	msg_sing := if is_downdate {
+		'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold'
+	} else {
+		'Cholesky rank-1 update violates positive-definiteness threshold'
+	}
+	msg_ovf := if is_downdate {
+		'overflow during Cholesky rank-1 downdate'
+	} else {
+		'overflow during Cholesky rank-1 update'
+	}
+	// Pre-check diagonals & Cauchy-Schwarz before returning singular so a zero diagonal
+	// with a nonzero off-diagonal (e.g. leading [[0, -1], [-1, 1]]) classifies as non-PSD (200307).
+	mut has_zero_diag := false
+	for i := 0; i < n; i++ {
+		d := p_bi[i * n + i]
+		if d.neg && d.limbs.len > 0 {
+			return errors.new_literal(err_not_psd, .invalid_input, msg_not_psd)
+		}
+		if d.limbs.len == 0 {
+			has_zero_diag = true
+			for j := 0; j < n; j++ {
+				if j != i && p_bi[i * n + j].limbs.len > 0 {
+					return errors.new_literal(err_not_psd, .invalid_input, msg_not_psd)
+				}
+			}
+		}
+	}
+	if has_zero_diag {
+		return errors.new_literal(err_singular_covariance, .invalid_input, msg_sing)
+	}
+	mut s_shift := [max_covariance_dim]int{}
+	mut sum_s := 0
+	for i := 0; i < n; i++ {
+		d_dd := psd_bi_to_chol_dd(p_bi[i * n + i], p_exp[i * n + i])
+		half_e := if d_dd.exp >= 0 { d_dd.exp / 2 } else { (d_dd.exp - 1) / 2 }
+		s_shift[i] = -half_e
+		sum_s += s_shift[i]
+	}
+	mut has_min := false
+	mut min_exp := 0
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if p_bi[i * n + j].limbs.len > 0 {
+				ex_s := p_exp[i * n + j] + s_shift[i] + s_shift[j]
+				if !has_min || ex_s < min_exp {
+					min_exp = ex_s
+					has_min = true
+				}
+			}
+		}
+	}
+	if !has_min {
+		return errors.new_literal(err_singular_covariance, .invalid_input, msg_sing)
+	}
+	if (min_exp & 1) != 0 {
+		min_exp--
+	}
+	half_min_exp := min_exp / 2
+	mut w := []PsdBigInt{len: n * n, cap: n * n}
+	defer {
+		for idx := 0; idx < w.len; idx++ {
+			w[idx].destroy()
+		}
+		unsafe { w.free() }
+	}
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if p_bi[i * n + j].limbs.len > 0 {
+				sh := (p_exp[i * n + j] + s_shift[i] + s_shift[j]) - min_exp
+				if sh > 0 {
+					sl := psd_bi_shl_limbs(p_bi[i * n + j].limbs, sh)
+					w[i * n + j] = PsdBigInt{
+						neg:   p_bi[i * n + j].neg
+						limbs: sl
+					}
+				} else {
+					w[i * n + j] = p_bi[i * n + j].clone()
+				}
+			}
+		}
+	}
+	mut p_prev := psd_bi_from_u64(1, false)
+	mut det_ok := false
+	defer {
+		if !det_ok {
+			p_prev.destroy()
+		}
+	}
+	_, eps_mant, eps_exp := f64_exact_dyadic(chol_cancel_eps)
+	mut eps_bi := psd_bi_from_u64(eps_mant, false)
+	defer {
+		eps_bi.destroy()
+	}
+	for k := 0; k < n; k++ {
+		p_k := w[k * n + k]
+		if p_k.neg && p_k.limbs.len > 0 {
+			return errors.new_literal(err_not_psd, .invalid_input, msg_not_psd)
+		}
+		if p_k.limbs.len == 0 {
+			for r := k; r < n; r++ {
+				if w[r * n + r].neg && w[r * n + r].limbs.len > 0 {
+					return errors.new_literal(err_not_psd, .invalid_input, msg_not_psd)
+				}
+				if r > k && w[r * n + k].limbs.len > 0 {
+					return errors.new_literal(err_not_psd, .invalid_input, msg_not_psd)
+				}
+			}
+			return errors.new_literal(err_singular_covariance, .invalid_input, msg_sing)
+		}
+		rem_exp := min_exp - 2 * s_shift[k]
+		mut p_akk := psd_bi_mul(p_prev, p_bi[k * n + k])
+		has_sum_sq := psd_bi_cmp_scaled_pos(p_k, rem_exp, p_akk, p_exp[k * n + k]) < 0
+		if has_sum_sq {
+			mut rhs_eps := psd_bi_mul(p_akk, eps_bi)
+			violates_eps := psd_bi_cmp_scaled_pos(p_k, rem_exp, rhs_eps, p_exp[k * n + k] + eps_exp) <= 0
+			rhs_eps.destroy()
+			if violates_eps {
+				p_akk.destroy()
+				return errors.new_literal(err_singular_covariance, .invalid_input, msg_sing)
+			}
+		}
+		p_akk.destroy()
+		p_prev_dd := psd_bi_to_chol_dd(p_prev, 0)
+		p_k_dd := psd_bi_to_chol_dd(p_k, 0)
+		denom_dd := chol_dd_sqrt(chol_dd_mul(p_prev_dd, p_k_dd))
+		for i := k; i < n; i++ {
+			if w[i * n + k].limbs.len == 0 {
+				l_out[i * n + k] = 0.0
+				continue
+			}
+			num_dd := psd_bi_to_chol_dd(w[i * n + k], half_min_exp - s_shift[i])
+			val_f := chol_dd_to_f64_exact(chol_dd_div(num_dd, denom_dd))
+			if !math.is_finite(val_f) {
+				return errors.new_literal(err_overflow, .invalid_input, msg_ovf)
+			}
+			if i == k && val_f <= 0.0 {
+				return errors.new_literal(err_singular_covariance, .invalid_input, msg_sing)
+			}
+			l_out[i * n + k] = if val_f == 0.0 { 0.0 } else { val_f }
+		}
+		for j := k + 1; j < n; j++ {
+			l_out[k * n + j] = 0.0
+		}
+		for i := k + 1; i < n; i++ {
+			wik := w[i * n + k]
+			for j := i; j < n; j++ {
+				wjk := w[j * n + k]
+				if wik.limbs.len == 0 && wjk.limbs.len == 0 && w[i * n + j].limbs.len == 0 {
+					continue
+				}
+				mut num := PsdBigInt{}
+				if wik.limbs.len == 0 || wjk.limbs.len == 0 {
+					num = psd_bi_mul(p_k, w[i * n + j])
+				} else {
+					mut t1 := psd_bi_mul(p_k, w[i * n + j])
+					mut t2 := psd_bi_mul(wik, wjk)
+					num = psd_bi_sub(t1, t2)
+					t1.destroy()
+					t2.destroy()
+				}
+				mut val := PsdBigInt{}
+				if k > 0 {
+					val = psd_bi_div_exact(num, p_prev)
+					num.destroy()
+				} else {
+					val = num
+				}
+				w[i * n + j].destroy()
+				w[i * n + j] = val
+				if j != i {
+					w[j * n + i].destroy()
+					w[j * n + i] = val.clone()
+				}
+			}
+		}
+		p_prev.destroy()
+		p_prev = w[k * n + k]
+		w[k * n + k] = PsdBigInt{}
+	}
+	det_ok = true
+	return ExactDetResult{
+		det: p_prev
+		exp: n * min_exp - 2 * sum_s
+	}
+}
+
+// Exact arbitrary-precision PsdBigInt rank-1 update/downdate reconstruction:
+// computes P_new = L_in * L_in^T +- alpha * v * v^T with zero intermediate rounding error
+// and extracts L_out to 0.5 ULP via unpivoted exact Bareiss LDL^T with exact chol_cancel_eps
+// enforcement.
+fn cholesky_rank1_exact_bi(l_in []f64, n int, alpha f64, v []f64, is_downdate bool, mut l_out []f64) ! {
+	mut p_bi := []PsdBigInt{len: n * n, cap: n * n}
+	mut p_exp := []int{len: n * n, cap: n * n}
+	defer {
+		for idx := 0; idx < p_bi.len; idx++ {
+			p_bi[idx].destroy()
+		}
+		unsafe {
+			p_bi.free()
+			p_exp.free()
+		}
+	}
+	_, a_mant, a_exp := f64_exact_dyadic(alpha)
+	mut a_bi := if a_mant != 0 { psd_bi_from_u64(a_mant, false) } else { PsdBigInt{} }
+	defer {
+		a_bi.destroy()
+	}
+	mut terms_bi := []PsdBigInt{len: n + 1, cap: n + 1}
+	mut terms_exp := [max_covariance_dim + 1]int{}
+	defer {
+		for idx := 0; idx < terms_bi.len; idx++ {
+			terms_bi[idx].destroy()
+		}
+		unsafe { terms_bi.free() }
+	}
+	for i := 0; i < n; i++ {
+		vi_neg, vi_mant, vi_exp := f64_exact_dyadic(v[i])
+		for j := i; j < n; j++ {
+			mut tn := 0
+			for k := 0; k <= i; k++ {
+				lik_neg, lik_mant, lik_exp := f64_exact_dyadic(l_in[i * n + k])
+				ljk_neg, ljk_mant, ljk_exp := f64_exact_dyadic(l_in[j * n + k])
+				if lik_mant == 0 || ljk_mant == 0 {
+					continue
+				}
+				mut b1 := psd_bi_from_u64(lik_mant, lik_neg != ljk_neg)
+				mut b2 := psd_bi_from_u64(ljk_mant, false)
+				terms_bi[tn] = psd_bi_mul(b1, b2)
+				b1.destroy()
+				b2.destroy()
+				terms_exp[tn] = lik_exp + ljk_exp
+				tn++
+			}
+			vj_neg, vj_mant, vj_exp := f64_exact_dyadic(v[j])
+			if a_mant != 0 && vi_mant != 0 && vj_mant != 0 {
+				sign_v := (vi_neg != vj_neg) != is_downdate
+				mut b1 := psd_bi_from_u64(vi_mant, sign_v)
+				mut b2 := psd_bi_from_u64(vj_mant, false)
+				mut vv := psd_bi_mul(b1, b2)
+				b1.destroy()
+				b2.destroy()
+				terms_bi[tn] = psd_bi_mul(a_bi, vv)
+				vv.destroy()
+				terms_exp[tn] = a_exp + vi_exp + vj_exp
+				tn++
+			}
+			mut acc := PsdBigInt{}
+			mut acc_e := 0
+			if tn > 0 {
+				mut min_te := terms_exp[0]
+				for t := 1; t < tn; t++ {
+					if terms_exp[t] < min_te {
+						min_te = terms_exp[t]
+					}
+				}
+				acc_e = min_te
+				for t := 0; t < tn; t++ {
+					sh := terms_exp[t] - min_te
+					mut next_a := PsdBigInt{}
+					if sh > 0 {
+						sl := psd_bi_shl_limbs(terms_bi[t].limbs, sh)
+						mut shifted := PsdBigInt{
+							neg:   terms_bi[t].neg
+							limbs: sl
+						}
+						next_a = psd_bi_add(acc, shifted)
+						shifted.destroy()
+					} else {
+						next_a = psd_bi_add(acc, terms_bi[t])
+					}
+					acc.destroy()
+					acc = next_a
+					terms_bi[t].destroy()
+				}
+			}
+			if acc.limbs.len > 0 {
+				tz := psd_bi_strip_tz(mut acc)
+				acc_e += tz
+			}
+			p_bi[i * n + j] = acc
+			p_exp[i * n + j] = acc_e
+			if j != i {
+				p_bi[j * n + i] = acc.clone()
+				p_exp[j * n + i] = acc_e
+			}
+		}
+	}
+	mut det_res := cholesky_bareiss_from_pbi(p_bi, p_exp, n, is_downdate, mut l_out)!
+	det_res.destroy()
+}
+
+// Exact rank-1 update/downdate directly from an exact arbitrary-precision dyadic covariance
+// P_old[i,j] = old_bi[i,j] * 2^{old_exp[i,j]}. Preserves exact dyadic backing across arbitrary
+// update/downdate chains (even when entries exceed 53 bits) and enforces the exact global
+// determinant ratio rho^2 = det(P_new) / det(P_old) > chol_cancel_eps on downdates.
+fn cholesky_rank1_from_pbi_exact(old_bi []PsdBigInt, old_exp []int, n int, alpha f64, v []f64, is_downdate bool, mut l_out []f64) !ExactPbiMat {
+	mut p_bi := []PsdBigInt{len: n * n, cap: n * n}
+	mut p_exp := []int{len: n * n, cap: n * n}
+	mut ok := false
+	defer {
+		if !ok {
+			for idx := 0; idx < p_bi.len; idx++ {
+				p_bi[idx].destroy()
+			}
+			unsafe {
+				p_bi.free()
+				p_exp.free()
+			}
+		}
+	}
+	_, a_mant, a_exp := f64_exact_dyadic(alpha)
+	mut a_bi := if a_mant != 0 { psd_bi_from_u64(a_mant, false) } else { PsdBigInt{} }
+	defer {
+		a_bi.destroy()
+	}
+	for i := 0; i < n; i++ {
+		vi_neg, vi_mant, vi_exp := f64_exact_dyadic(v[i])
+		for j := i; j < n; j++ {
+			idx := i * n + j
+			vj_neg, vj_mant, vj_exp := f64_exact_dyadic(v[j])
+			has_c := old_bi[idx].limbs.len > 0
+			has_v := a_mant != 0 && vi_mant != 0 && vj_mant != 0
+			mut acc := PsdBigInt{}
+			mut acc_e := 0
+			if has_c && !has_v {
+				acc = old_bi[idx].clone()
+				acc_e = old_exp[idx]
+			} else if !has_c && has_v {
+				sign_v := (vi_neg != vj_neg) != is_downdate
+				mut b1 := psd_bi_from_u64(vi_mant, sign_v)
+				mut b2 := psd_bi_from_u64(vj_mant, false)
+				mut vv := psd_bi_mul(b1, b2)
+				b1.destroy()
+				b2.destroy()
+				acc = psd_bi_mul(a_bi, vv)
+				vv.destroy()
+				acc_e = a_exp + vi_exp + vj_exp
+			} else if has_c && has_v {
+				c_e := old_exp[idx]
+				sign_v := (vi_neg != vj_neg) != is_downdate
+				mut b1 := psd_bi_from_u64(vi_mant, sign_v)
+				mut b2 := psd_bi_from_u64(vj_mant, false)
+				mut vv := psd_bi_mul(b1, b2)
+				b1.destroy()
+				b2.destroy()
+				mut v_bi := psd_bi_mul(a_bi, vv)
+				vv.destroy()
+				v_e := a_exp + vi_exp + vj_exp
+				min_te := if c_e <= v_e { c_e } else { v_e }
+				acc_e = min_te
+				if c_e == v_e {
+					acc = psd_bi_add(old_bi[idx], v_bi)
+				} else if c_e > v_e {
+					sl := psd_bi_shl_limbs(old_bi[idx].limbs, c_e - v_e)
+					mut sc := PsdBigInt{
+						neg:   old_bi[idx].neg
+						limbs: sl
+					}
+					acc = psd_bi_add(sc, v_bi)
+					sc.destroy()
+				} else {
+					sl := psd_bi_shl_limbs(v_bi.limbs, v_e - c_e)
+					mut sv := PsdBigInt{
+						neg:   v_bi.neg
+						limbs: sl
+					}
+					acc = psd_bi_add(old_bi[idx], sv)
+					sv.destroy()
+				}
+				v_bi.destroy()
+			}
+			if acc.limbs.len > 0 {
+				tz := psd_bi_strip_tz(mut acc)
+				acc_e += tz
+			}
+			p_bi[idx] = acc
+			p_exp[idx] = acc_e
+			if j != i {
+				p_bi[j * n + i] = acc.clone()
+				p_exp[j * n + i] = acc_e
+			}
+		}
+	}
+	mut det_new := cholesky_bareiss_from_pbi(p_bi, p_exp, n, is_downdate, mut l_out)!
+	defer {
+		det_new.destroy()
+	}
+	if is_downdate {
+		// Enforce exact global Matrix Determinant Lemma rho^2 = det(P_new)/det(P_old) > chol_cancel_eps.
+		mut det_old := cholesky_bareiss_det_pbi(old_bi, old_exp, n)
+		defer {
+			det_old.destroy()
+		}
+		_, eps_mant, eps_exp := f64_exact_dyadic(chol_cancel_eps)
+		mut eps_bi := psd_bi_from_u64(eps_mant, false)
+		mut rhs := psd_bi_mul(det_old.det, eps_bi)
+		eps_bi.destroy()
+		violates_rho := psd_bi_cmp_scaled_pos(det_new.det, det_new.exp, rhs, det_old.exp + eps_exp) <= 0
+		rhs.destroy()
+		if violates_rho {
+			return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
+		}
+	}
+	ok = true
+	return ExactPbiMat{
+		bi:  p_bi
+		exp: p_exp
+	}
+}
+
+fn compute_rank1_update_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) ! {
 	sa_dd := chol_dd_sqrt(chol_dd_from_f64(alpha))
 	mut w := [max_covariance_dim]CholDD{}
 	for i := 0; i < n; i++ {
@@ -1083,9 +1866,24 @@ fn compute_rank1_update_dd(n int, alpha f64, v []f64, mut l_out []f64) ! {
 			idx := i * n + k
 			lik := chol_dd_from_f64(l_out[idx])
 			wi := w[i]
-			new_lik_dd := chol_dd_add(chol_dd_mul(c, lik), chol_dd_mul(s, wi))
-			new_wi_dd := chol_dd_add(chol_dd_neg(chol_dd_mul(s, lik)), chol_dd_mul(c,
-				wi))
+			p1 := chol_dd_mul(c, lik)
+			p2 := chol_dd_mul(s, wi)
+			new_lik_dd := chol_dd_add(p1, p2)
+			q1 := chol_dd_neg(chol_dd_mul(s, lik))
+			q2 := chol_dd_mul(c, wi)
+			new_wi_dd := chol_dd_add(q1, q2)
+			if p1.hi != 0.0 && p2.hi != 0.0 {
+				mp := if p1.exp >= p2.exp { p1.exp } else { p2.exp }
+				if new_lik_dd.hi == 0.0 || mp - new_lik_dd.exp >= 80 {
+					return cholesky_rank1_exact_bi(l_in, n, alpha, v, false, mut l_out)
+				}
+			}
+			if q1.hi != 0.0 && q2.hi != 0.0 {
+				mq := if q1.exp >= q2.exp { q1.exp } else { q2.exp }
+				if new_wi_dd.hi == 0.0 || mq - new_wi_dd.exp >= 80 {
+					return cholesky_rank1_exact_bi(l_in, n, alpha, v, false, mut l_out)
+				}
+			}
 			new_lik := chol_dd_to_f64_exact(new_lik_dd)
 			if !math.is_finite(new_lik) || !math.is_finite(chol_dd_to_f64(new_wi_dd)) {
 				return errors.new_literal(err_overflow, .invalid_input, 'overflow during Cholesky rank-1 update')
@@ -1103,8 +1901,8 @@ fn compute_rank1_update_dd(n int, alpha f64, v []f64, mut l_out []f64) ! {
 				max_abs = al
 			}
 		}
-		if row_violates_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
-			return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 update violates positive-definiteness threshold')
+		if row_near_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
+			return cholesky_rank1_exact_bi(l_in, n, alpha, v, false, mut l_out)
 		}
 	}
 }
@@ -1136,7 +1934,7 @@ fn compute_rank1_update(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) 
 		w[i] = wi
 	}
 	if needs_dd {
-		return compute_rank1_update_dd(n, alpha, v, mut l_out)
+		return compute_rank1_update_dd(l_in, n, alpha, v, mut l_out)
 	}
 	for k := 0; k < n; k++ {
 		wk := w[k]
@@ -1161,7 +1959,7 @@ fn compute_rank1_update(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) 
 					l_out[rrow + rj] = 0.0
 				}
 			}
-			return compute_rank1_update_dd(n, alpha, v, mut l_out)
+			return compute_rank1_update_dd(l_in, n, alpha, v, mut l_out)
 		}
 		for i := k + 1; i < n; i++ {
 			idx := i * n + k
@@ -1191,7 +1989,7 @@ fn compute_rank1_update(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) 
 						l_out[rrow + rj] = 0.0
 					}
 				}
-				return compute_rank1_update_dd(n, alpha, v, mut l_out)
+				return compute_rank1_update_dd(l_in, n, alpha, v, mut l_out)
 			}
 			l_out[idx] = if new_lik == 0.0 { 0.0 } else { new_lik }
 			w[i] = new_wi
@@ -1207,67 +2005,35 @@ fn compute_rank1_update(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) 
 				max_abs = al
 			}
 		}
-		if row_violates_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
-			return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 update violates positive-definiteness threshold')
+		if row_near_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
+			for ri := 0; ri < n; ri++ {
+				rrow := ri * n
+				for rj := 0; rj <= ri; rj++ {
+					l_out[rrow + rj] = l_in[rrow + rj]
+				}
+				for rj := ri + 1; rj < n; rj++ {
+					l_out[rrow + rj] = 0.0
+				}
+			}
+			return compute_rank1_update_dd(l_in, n, alpha, v, mut l_out)
 		}
 	}
 }
 
-// High-precision 106-bit Double-Double O(d^3) fallback on P_new = L L^T - alpha v v^T.
-// Uses dimensionless 106-bit dd_rho_sq = 1 - alpha * ||L^{-1} v||_2^2 in CholDD domain
-// (before narrowing to binary64) so near-threshold or subnormal values cannot misclassify.
-fn cholesky_downdate_fallback(l_in []f64, n int, alpha f64, v []f64, dd_rho_sq CholDD, mut l_out []f64) ! {
+// Exact arbitrary-precision PsdBigInt fallback on P_new = L L^T - alpha v v^T whenever
+// a downdated row violates or lies within 1% of chol_cancel_eps (avoids binary64 rounding
+// distortion of P_new overturning a true singular verdict).
+fn cholesky_downdate_fallback(l_in []f64, n int, alpha f64, v []f64, dd_rho_sq CholDD, rho_certified_gt_eps bool, mut l_out []f64) ! {
 	eps_dd := chol_dd_from_f64(chol_cancel_eps)
-	if dd_rho_sq.hi < 0.0 {
-		return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
-	}
-	if dd_rho_sq.hi == 0.0 || chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd)).hi <= 0.0 {
-		return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
-	}
-	mut p_new := []f64{len: n * n, cap: n * n}
-	defer {
-		unsafe { p_new.free() }
-	}
-	alpha_dd := chol_dd_from_f64(alpha)
-	for i := 0; i < n; i++ {
-		vi_dd := chol_dd_from_f64(v[i])
-		for j := i; j < n; j++ {
-			mut sum_dd := CholDD{}
-			for k := 0; k <= i; k++ {
-				prod_dd := chol_dd_mul(chol_dd_from_f64(l_in[i * n + k]), chol_dd_from_f64(l_in[j * n + k]))
-				sum_dd = chol_dd_add(sum_dd, prod_dd)
-			}
-			sub_dd := chol_dd_mul(alpha_dd, chol_dd_mul(vi_dd, chol_dd_from_f64(v[j])))
-			entry_dd := chol_dd_add(sum_dd, chol_dd_neg(sub_dd))
-			val := chol_dd_to_f64(entry_dd)
-			if !math.is_finite(val) {
-				return errors.new_literal(err_overflow, .invalid_input, 'overflow during Cholesky downdate fallback')
-			}
-			if i == j && val < 0.0 {
-				return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate produces negative variance')
-			}
-			p_new[i * n + j] = val
-			p_new[j * n + i] = val
+	if !rho_certified_gt_eps {
+		if dd_rho_sq.hi < 0.0 {
+			return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
+		}
+		if dd_rho_sq.hi == 0.0 || chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd)).hi <= 0.0 {
+			return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
 		}
 	}
-	for idx := 0; idx < n * n; idx++ {
-		l_out[idx] = 0.0
-	}
-	cholesky_factorize(p_new, n, 0.0, mut l_out) or {
-		code := errors.code_of(err)
-		errors.destroy_error(err)
-		if code == err_overflow {
-			return errors.new_literal(err_overflow, .invalid_input, 'overflow during Cholesky downdate fallback')
-		}
-		// dd_rho_sq > chol_cancel_eps already confirmed P_new is strictly PD, so failure
-		// in cholesky_factorize reflects chol_cancel_eps singularity on a row of P_new.
-		return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
-	}
-	for idx := 0; idx < n * n; idx++ {
-		if l_out[idx] == 0.0 {
-			l_out[idx] = 0.0
-		}
-	}
+	cholesky_rank1_exact_bi(l_in, n, alpha, v, true, mut l_out)!
 }
 
 // 106-bit Double-Double O(d^2) dchdd downdate for ill-conditioned L or near-boundary rho_sq.
@@ -1479,6 +2245,37 @@ fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []
 			needs_exact_bi = true
 			break
 		}
+		// Escalate to exact PsdBigInt triangular solve whenever componentwise uncertainty
+		// leaves fewer than 64 bits of relative accuracy on q[i] (which can corrupt downstream
+		// Givens rotations even when rho_unc is tiny, e.g. Adv-R3 #5).
+		if err_q[i].hi > 0.0 && (q[i].hi == 0.0 || q[i].exp - err_q[i].exp < 64) {
+			needs_exact_bi = true
+			break
+		}
+	}
+	if !needs_exact_bi {
+		// Also escalate if sqrt(alpha) * err_q[i] * max|L| could perturb a rotation entry above 2^-64 * min_diag(L).
+		sa_chk := chol_dd_sqrt(chol_dd_from_f64(alpha))
+		mut max_l_exp := -10000
+		mut min_d_exp := 10000
+		for i := 0; i < n; i++ {
+			d_dd := chol_dd_from_f64(l_in[i * n + i])
+			if d_dd.hi > 0.0 && d_dd.exp < min_d_exp {
+				min_d_exp = d_dd.exp
+			}
+			for k := 0; k <= i; k++ {
+				e_dd := chol_dd_from_f64(l_in[i * n + k])
+				if e_dd.hi != 0.0 && e_dd.exp > max_l_exp {
+					max_l_exp = e_dd.exp
+				}
+			}
+		}
+		for i := 0; i < n; i++ {
+			if err_q[i].hi > 0.0 && sa_chk.exp + err_q[i].exp + max_l_exp >= min_d_exp - 64 {
+				needs_exact_bi = true
+				break
+			}
+		}
 	}
 	eps_dd := chol_dd_from_f64(chol_cancel_eps)
 	mut dd_rho_sq := CholDD{}
@@ -1624,10 +2421,14 @@ fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []
 				}
 			}
 			// Compare purely in exponent-separated CholDD domain (no premature f64 narrowing/underflow).
-			// Escalate to exact PsdBigInt solve whenever uncertainty band straddles 0 or chol_cancel_eps.
-			if rho_unc.hi != 0.0 {
+			// Escalate to exact PsdBigInt solve whenever uncertainty band straddles 0 or chol_cancel_eps,
+			// or when dd_rho_sq lies within 2^-80 relative of chol_cancel_eps (where truncated expansion
+			// terms below 106 bits can decide strict inequality).
+			diff_eps := chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd))
+			if dd_rho_sq.hi > 0.0 && (diff_eps.hi == 0.0 || dd_rho_sq.exp - diff_eps.exp >= 80) {
+				needs_exact_bi = true
+			} else if rho_unc.hi != 0.0 {
 				ten_unc := chol_dd_mul(chol_dd_from_f64(10.0), rho_unc)
-				diff_eps := chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd))
 				if rho_unc.exp >= -52 || chol_dd_cmp_abs(dd_rho_sq, ten_unc) <= 0
 					|| chol_dd_cmp_abs(diff_eps, ten_unc) <= 0 {
 					needs_exact_bi = true
@@ -1635,15 +2436,17 @@ fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []
 			}
 		}
 	}
+	mut rho_certified_gt_eps := false
 	if needs_exact_bi {
 		ex := cholesky_solve_exact_bi(l_in, n, v, alpha, true)
 		if ex.rho_sign < 0 {
 			return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
 		}
-		if ex.rho_sign == 0 || chol_dd_add(ex.rho_dd, chol_dd_neg(eps_dd)).hi <= 0.0 {
+		if !ex.rho_gt_eps {
 			return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
 		}
 		dd_rho_sq = ex.rho_dd
+		rho_certified_gt_eps = true
 		for i := 0; i < n; i++ {
 			q[i] = ex.q_dd[i]
 		}
@@ -1675,54 +2478,73 @@ fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []
 		}
 	}
 
-	// Build exact backward orthogonal Givens rotations from 106-bit sqrt(dd_rho_sq) and p = sqrt(alpha)*q.
+	// Build exact backward orthogonal Givens rotations in 106-bit CholDD from sqrt(dd_rho_sq) and p = sqrt(alpha)*q.
 	sa_dd := chol_dd_sqrt(chol_dd_from_f64(alpha))
-	mut cs := [max_covariance_dim]f64{}
-	mut ss := [max_covariance_dim]f64{}
+	mut cs_dd := [max_covariance_dim]CholDD{}
 	mut ss_dd := [max_covariance_dim]CholDD{}
 	mut alpha_cur := chol_dd_sqrt(dd_rho_sq)
+	mut first_nz_s := n
 	for k := n - 1; k >= 0; k-- {
 		pk_dd := chol_dd_mul(sa_dd, q[k])
 		if pk_dd.hi == 0.0 {
-			cs[k] = 1.0
-			ss[k] = 0.0
+			cs_dd[k] = chol_dd_from_f64(1.0)
 			continue
 		}
-		pk := chol_dd_to_f64(pk_dd)
-		ac := chol_dd_to_f64(alpha_cur)
-		if math.abs(pk) < 1e-290 {
-			cs[k] = 1.0
-			ss[k] = 0.0
-			ss_dd[k] = chol_dd_div_f64(pk_dd, ac)
-			continue
-		}
-		scale := chol_safe_hypot(ac, pk)
-		cs[k] = ac / scale
-		ss[k] = pk / scale
-		ss_dd[k] = chol_dd_div_f64(pk_dd, scale)
-		// Keep alpha_cur in 106-bit DD: sqrt(alpha_cur^2 + pk^2)
-		alpha_cur = chol_dd_sqrt(chol_dd_add(chol_dd_mul(alpha_cur, alpha_cur), chol_dd_mul(pk_dd,
+		scale_dd := chol_dd_sqrt(chol_dd_add(chol_dd_mul(alpha_cur, alpha_cur), chol_dd_mul(pk_dd,
 			pk_dd)))
+		cs_dd[k] = chol_dd_div(alpha_cur, scale_dd)
+		ss_dd[k] = chol_dd_div(pk_dd, scale_dd)
+		first_nz_s = k
+		alpha_cur = scale_dd
 	}
 	for i := 0; i < n; i++ {
-		mut ti := 0.0
+		mut ti_dd := CholDD{}
 		mut max_abs := 0.0
 		row_off := i * n
-		for k := i; k >= 0; k-- {
-			lik := l_in[row_off + k]
-			ck := cs[k]
-			sk := ss[k]
-			mut new_lik := 0.0
-			if sk != 0.0 || ss_dd[k].hi == 0.0 {
-				new_lik = ck * lik - sk * ti
-				ti = sk * lik + ck * ti
-			} else {
-				s_ti := chol_dd_to_f64(chol_dd_mul(ss_dd[k], chol_dd_from_f64(ti)))
-				s_lik := chol_dd_to_f64(chol_dd_mul(ss_dd[k], chol_dd_from_f64(lik)))
-				new_lik = ck * lik - s_ti
-				ti = s_lik + ck * ti
+		// Exact structural-zero theorem for LINPACK dchdd: if v[i] == 0 and L[i, 0..j0-1] == 0,
+		// then P'[i, 0..j0-1] == 0 identically, so L'[i, 0..j0-1] == 0 and ti vanishes after k == j0.
+		mut k_stop := 0
+		if v[i] == 0.0 {
+			for k_stop < i && l_in[row_off + k_stop] == 0.0 {
+				l_out[row_off + k_stop] = 0.0
+				k_stop++
 			}
-			if !math.is_finite(new_lik) || !math.is_finite(ti) {
+		}
+		ti_stop := if k_stop > first_nz_s { k_stop } else { first_nz_s }
+		for k := i; k >= k_stop; k-- {
+			lik_dd := chol_dd_from_f64(l_in[row_off + k])
+			ck := cs_dd[k]
+			sk := ss_dd[k]
+			if sk.hi == 0.0 {
+				norm_lik := if l_in[row_off + k] == 0.0 { 0.0 } else { l_in[row_off + k] }
+				l_out[row_off + k] = norm_lik
+				al := if norm_lik < 0.0 { -norm_lik } else { norm_lik }
+				if al > max_abs {
+					max_abs = al
+				}
+				continue
+			}
+			p1 := chol_dd_mul(ck, lik_dd)
+			p2 := chol_dd_mul(sk, ti_dd)
+			new_lik_dd := chol_dd_add(p1, chol_dd_neg(p2))
+			q1 := chol_dd_mul(sk, lik_dd)
+			q2 := chol_dd_mul(ck, ti_dd)
+			next_ti_dd := chol_dd_add(q1, q2)
+			if p1.hi != 0.0 && p2.hi != 0.0 {
+				mp := if p1.exp >= p2.exp { p1.exp } else { p2.exp }
+				if new_lik_dd.hi == 0.0 || mp - new_lik_dd.exp >= 80 {
+					return cholesky_rank1_exact_bi(l_in, n, alpha, v, true, mut l_out)
+				}
+			}
+			if k > ti_stop && q1.hi != 0.0 && q2.hi != 0.0 {
+				mq := if q1.exp >= q2.exp { q1.exp } else { q2.exp }
+				if next_ti_dd.hi == 0.0 || mq - next_ti_dd.exp >= 80 {
+					return cholesky_rank1_exact_bi(l_in, n, alpha, v, true, mut l_out)
+				}
+			}
+			ti_dd = next_ti_dd
+			new_lik := chol_dd_to_f64_exact(new_lik_dd)
+			if !math.is_finite(new_lik) || !math.is_finite(chol_dd_to_f64(ti_dd)) {
 				return errors.new_literal(err_overflow, .invalid_input, 'overflow during Cholesky rank-1 downdate')
 			}
 			norm_lik := if new_lik == 0.0 { 0.0 } else { new_lik }
@@ -1735,8 +2557,9 @@ fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []
 		for k := i + 1; k < n; k++ {
 			l_out[row_off + k] = 0.0
 		}
-		if row_violates_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
-			return cholesky_downdate_fallback(l_in, n, alpha, v, dd_rho_sq, mut l_out)
+		if row_near_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
+			return cholesky_downdate_fallback(l_in, n, alpha, v, dd_rho_sq, rho_certified_gt_eps, mut
+				l_out)
 		}
 	}
 }
@@ -1824,6 +2647,13 @@ fn compute_rank1_downdate(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64
 			needs_dd = true
 			break
 		}
+		// Escalate whenever cancellation in L*q = v could mask a small nonzero rotation
+		// (e.g. rem == 0 from subtracting rounded non-dyadic terms such as binary64(1/3)).
+		if (rem == 0.0 && (row_mag > 0.0 || row_err > 0.0))
+			|| (row_mag > 0.0 && math.abs(rem) < 1e-6 * row_mag) {
+			needs_dd = true
+			break
+		}
 		qi := rem / lii
 		if !math.is_finite(qi) || (rem != 0.0 && math.abs(qi) < 1e-290) {
 			needs_dd = true
@@ -1843,6 +2673,21 @@ fn compute_rank1_downdate(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64
 	}
 	if needs_dd || max_q == 0.0 {
 		return compute_rank1_downdate_dd(l_in, n, alpha, v, mut l_out)
+	}
+	mut max_l_abs := 0.0
+	mut min_l_diag := math.inf(1)
+	for i := 0; i < n; i++ {
+		d := l_in[i * n + i]
+		if d < min_l_diag {
+			min_l_diag = d
+		}
+		row_off := i * n
+		for k := 0; k <= i; k++ {
+			a := math.abs(l_in[row_off + k])
+			if a > max_l_abs {
+				max_l_abs = a
+			}
+		}
 	}
 	// Overflow/underflow-safe ||p||_2 = sqrt(alpha) * ||q||_2 plus rigorous Higham ||err_p||_2 bound.
 	mut p := [max_covariance_dim]f64{}
@@ -1886,7 +2731,8 @@ fn compute_rank1_downdate(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64
 		// Rigorous Higham lower bound certifies true ||p||_2 > 1 -> strictly non-PSD.
 		return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
 	}
-	if err_p_sum > 1e-9 * math.max(1.0, norm_p) || norm_p + err_p_sum >= 1.0 - 5e-4 {
+	if err_p_sum > 1e-9 * math.max(1.0, norm_p) || norm_p + err_p_sum >= 1.0 - 5e-4
+		|| err_p_sum * max_l_abs > 1e-12 * min_l_diag {
 		return compute_rank1_downdate_dd(l_in, n, alpha, v, mut l_out)
 	}
 	rho_sq := (1.0 - norm_p) * (1.0 + norm_p)
@@ -1895,26 +2741,61 @@ fn compute_rank1_downdate(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64
 	}
 	// Backward orthogonal Givens rotations reducing [rho, p^T]^T -> [1, 0, ..., 0]^T.
 	mut alpha_cur := math.sqrt(rho_sq)
+	mut first_nz_s := n
 	for k := n - 1; k >= 0; k-- {
 		scale := chol_safe_hypot(alpha_cur, p[k])
 		cs[k] = alpha_cur / scale
 		ss[k] = p[k] / scale
+		if ss[k] != 0.0 {
+			first_nz_s = k
+		}
+		if math.abs(cs[k]) < 1e-290 || (p[k] != 0.0 && math.abs(ss[k]) < 1e-290) {
+			return compute_rank1_downdate_dd(l_in, n, alpha, v, mut l_out)
+		}
 		alpha_cur = scale
 	}
-	// Row-major cache-contiguous application with per-row chol_cancel_eps verification.
+	// Row-major cache-contiguous application with cancellation guard and per-row chol_cancel_eps verification.
 	for i := 0; i < n; i++ {
 		mut ti := 0.0
 		mut max_abs := 0.0
 		row_off := i * n
-		for k := i; k >= 0; k-- {
+		mut k_stop := 0
+		if v[i] == 0.0 {
+			for k_stop < i && l_in[row_off + k_stop] == 0.0 {
+				l_out[row_off + k_stop] = 0.0
+				k_stop++
+			}
+		}
+		ti_stop := if k_stop > first_nz_s { k_stop } else { first_nz_s }
+		for k := i; k >= k_stop; k-- {
 			lik := l_in[row_off + k]
 			ck := cs[k]
 			sk := ss[k]
+			if sk == 0.0 {
+				norm_lik := if lik == 0.0 { 0.0 } else { lik }
+				l_out[row_off + k] = norm_lik
+				al := if norm_lik < 0.0 { -norm_lik } else { norm_lik }
+				if al > max_abs {
+					max_abs = al
+				}
+				continue
+			}
 			new_lik := ck * lik - sk * ti
-			ti = sk * lik + ck * ti
-			if !math.is_finite(new_lik) || !math.is_finite(ti) {
+			new_ti := sk * lik + ck * ti
+			if !math.is_finite(new_lik) || !math.is_finite(new_ti) {
 				return errors.new_literal(err_overflow, .invalid_input, 'overflow during Cholesky rank-1 downdate')
 			}
+			lik_scale := math.abs(ck * lik) + math.abs(sk * ti)
+			ti_scale := math.abs(sk * lik) + math.abs(ck * ti)
+			if (new_lik == 0.0 && (lik != 0.0 || ti != 0.0))
+				|| (lik_scale > 0.0 && math.abs(new_lik) < 1e-6 * lik_scale)
+				|| (new_lik != 0.0 && math.abs(new_lik) < 1e-290)
+				|| (k > ti_stop && ((new_ti == 0.0 && (lik != 0.0 || ti != 0.0))
+					|| (ti_scale > 0.0 && math.abs(new_ti) < 1e-6 * ti_scale)
+					|| (new_ti != 0.0 && math.abs(new_ti) < 1e-290))) {
+				return compute_rank1_downdate_dd(l_in, n, alpha, v, mut l_out)
+			}
+			ti = new_ti
 			norm_lik := if new_lik == 0.0 { 0.0 } else { new_lik }
 			l_out[row_off + k] = norm_lik
 			al := if norm_lik < 0.0 { -norm_lik } else { norm_lik }
@@ -1925,10 +2806,19 @@ fn compute_rank1_downdate(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64
 		for k := i + 1; k < n; k++ {
 			l_out[row_off + k] = 0.0
 		}
-		if row_violates_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
+		if row_near_cancel_eps(l_out, row_off, i, l_out[row_off + i], max_abs) {
 			return compute_rank1_downdate_dd(l_in, n, alpha, v, mut l_out)
 		}
 	}
+}
+
+fn chol_vec_all_zero(v []f64) bool {
+	for x in v {
+		if x != 0.0 {
+			return false
+		}
+	}
+	return true
 }
 
 // cholesky_rank1_update computes a new CholeskyFactor L' satisfying
@@ -1946,12 +2836,27 @@ pub fn cholesky_rank1_update(factor CholeskyFactor, alpha f64, v []f64) !Cholesk
 			unsafe { l_out.free() }
 		}
 	}
-	compute_rank1_update(factor.data, n, alpha, v, mut l_out)!
+	mut ep := ExactPbiMat{}
+	if factor.exact_p_bi.len == n * n {
+		if alpha == 0.0 || chol_vec_all_zero(v) {
+			for i := 0; i < factor.data.len; i++ {
+				l_out[i] = factor.data[i]
+			}
+			ep = exact_pbi_clone(factor.exact_p_bi, factor.exact_p_exp)
+		} else {
+			ep = cholesky_rank1_from_pbi_exact(factor.exact_p_bi, factor.exact_p_exp,
+				n, alpha, v, false, mut l_out)!
+		}
+	} else {
+		compute_rank1_update(factor.data, n, alpha, v, mut l_out)!
+	}
 	ok = true
 	return CholeskyFactor{
-		n:     n
-		valid: true
-		data:  l_out
+		n:           n
+		valid:       true
+		data:        l_out
+		exact_p_bi:  ep.bi
+		exact_p_exp: ep.exp
 	}
 }
 
@@ -1972,12 +2877,27 @@ pub fn cholesky_rank1_downdate(factor CholeskyFactor, alpha f64, v []f64) !Chole
 			unsafe { l_out.free() }
 		}
 	}
-	compute_rank1_downdate(factor.data, n, alpha, v, mut l_out)!
+	mut ep := ExactPbiMat{}
+	if factor.exact_p_bi.len == n * n {
+		if alpha == 0.0 || chol_vec_all_zero(v) {
+			for i := 0; i < factor.data.len; i++ {
+				l_out[i] = factor.data[i]
+			}
+			ep = exact_pbi_clone(factor.exact_p_bi, factor.exact_p_exp)
+		} else {
+			ep = cholesky_rank1_from_pbi_exact(factor.exact_p_bi, factor.exact_p_exp,
+				n, alpha, v, true, mut l_out)!
+		}
+	} else {
+		compute_rank1_downdate(factor.data, n, alpha, v, mut l_out)!
+	}
 	ok = true
 	return CholeskyFactor{
-		n:     n
-		valid: true
-		data:  l_out
+		n:           n
+		valid:       true
+		data:        l_out
+		exact_p_bi:  ep.bi
+		exact_p_exp: ep.exp
 	}
 }
 
@@ -1985,13 +2905,24 @@ pub fn cholesky_rank1_downdate(factor CholeskyFactor, alpha f64, v []f64) !Chole
 // Error-atomic: computes into scratch first; any failure leaves f bit-for-bit untouched.
 pub fn (mut f CholeskyFactor) rank1_update_in_place(alpha f64, v []f64) ! {
 	validate_rank1_inputs(f, alpha, v)!
-	if alpha == 0.0 {
+	if alpha == 0.0 || chol_vec_all_zero(v) {
 		return
 	}
 	n := f.n
 	mut scratch := []f64{len: n * n, cap: n * n}
 	defer {
 		unsafe { scratch.free() }
+	}
+	if f.exact_p_bi.len == n * n {
+		new_ep := cholesky_rank1_from_pbi_exact(f.exact_p_bi, f.exact_p_exp, n, alpha,
+			v, false, mut scratch)!
+		for i := 0; i < f.data.len; i++ {
+			f.data[i] = scratch[i]
+		}
+		exact_pbi_free_slices(mut f.exact_p_bi, mut f.exact_p_exp)
+		f.exact_p_bi = new_ep.bi
+		f.exact_p_exp = new_ep.exp
+		return
 	}
 	compute_rank1_update(f.data, n, alpha, v, mut scratch)!
 	for i := 0; i < f.data.len; i++ {
@@ -2003,13 +2934,24 @@ pub fn (mut f CholeskyFactor) rank1_update_in_place(alpha f64, v []f64) ! {
 // Error-atomic: computes into scratch first; any non-SPD, singular, or overflow failure leaves f untouched.
 pub fn (mut f CholeskyFactor) rank1_downdate_in_place(alpha f64, v []f64) ! {
 	validate_rank1_inputs(f, alpha, v)!
-	if alpha == 0.0 {
+	if alpha == 0.0 || chol_vec_all_zero(v) {
 		return
 	}
 	n := f.n
 	mut scratch := []f64{len: n * n, cap: n * n}
 	defer {
 		unsafe { scratch.free() }
+	}
+	if f.exact_p_bi.len == n * n {
+		new_ep := cholesky_rank1_from_pbi_exact(f.exact_p_bi, f.exact_p_exp, n, alpha,
+			v, true, mut scratch)!
+		for i := 0; i < f.data.len; i++ {
+			f.data[i] = scratch[i]
+		}
+		exact_pbi_free_slices(mut f.exact_p_bi, mut f.exact_p_exp)
+		f.exact_p_bi = new_ep.bi
+		f.exact_p_exp = new_ep.exp
+		return
 	}
 	compute_rank1_downdate(f.data, n, alpha, v, mut scratch)!
 	for i := 0; i < f.data.len; i++ {
