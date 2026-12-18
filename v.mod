@@ -1,7 +1,7 @@
 Module {
 	name: 'observations'
 	description: 'Explicit-provenance V physical observations library: typed Observation[T] and Estimate[T], quality semilattice, clock-domain freshness, interval and covariance uncertainty, and bounded observation series'
-	version: '0.3.1'
+	version: '0.3.2'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/observations'
