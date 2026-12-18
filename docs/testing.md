@@ -30,3 +30,8 @@ independent-oracle mathematical law suite (`*_laws_test.v`).
   [Assertide](https://github.com/rad-ox/assertide).
 - No test result here constitutes hardware-in-the-loop (HIL) validation,
   WCET bounds, or functional-safety certification.
+
+## ThreadSanitizer (`make tsan` / `make check-ci`)
+
+- `make tsan` compiles and executes `observations_test.v quality/quality_test.v uncertainty/uncertainty_test.v provenance/provenance_test.v` under `-gc none -cc gcc -fsanitize=thread` (with `setarch "$(uname -m)" -R` and `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`) exercising concurrent `spawn` workers with `0` data races.
+- `make check-ci` runs `make check` followed by `make tsan` (matching Linux CI `run_tsan: true`).

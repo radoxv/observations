@@ -1079,3 +1079,84 @@ fn test_hardening_round2_directed_interval_affine_cancellation_and_subnormal_uni
 	}
 	assert (obs_ov_c.value() or { 0.0 }) == math.max_f64
 }
+
+struct ObservationsTsanArg {
+	worker_id int
+mut:
+	ok bool
+}
+
+fn observations_tsan_worker(raw voidptr) bool {
+	mut arg := unsafe { &ObservationsTsanArg(raw) }
+	mut mc := make_test_clock() or {
+		errors.destroy_error(err)
+		return false
+	}
+	defer {
+		mc.destroy()
+	}
+	mut src := provenance.new_source('sensor/tsan') or {
+		errors.destroy_error(err)
+		return false
+	}
+	defer {
+		src.destroy()
+	}
+	u_m := units.unit_meter()
+	u_km := units.unit_kilometer()
+	for i := 0; i < 32; i++ {
+		t0 := provenance.from_instant(mc.monotonic_now() or {
+			errors.destroy_error(err)
+			return false
+		}) or {
+			errors.destroy_error(err)
+			return false
+		}
+		val := f64(1000 * (arg.worker_id + 1) + i)
+		mut obs := observations.new_observation[f64](val, src, t0, u_m, quality.valid()) or {
+			errors.destroy_error(err)
+			return false
+		}
+		mut conv := observations.convert_observation_f64(obs, u_km) or {
+			obs.destroy()
+			errors.destroy_error(err)
+			return false
+		}
+		obs.destroy()
+		got := conv.value() or {
+			conv.destroy()
+			return false
+		}
+		conv.destroy()
+		if math.abs(got - val * 0.001) > 1e-12 {
+			return false
+		}
+	}
+	arg.ok = true
+	return true
+}
+
+fn test_concurrent_observation_conversions_tsan() {
+	worker_count := 4
+	mut args := []ObservationsTsanArg{len: worker_count, cap: worker_count, init: ObservationsTsanArg{
+		worker_id: index
+	}}
+	defer {
+		unsafe { args.free() }
+	}
+	mut threads := []thread bool{cap: worker_count}
+	for i := 0; i < worker_count; i++ {
+		threads << spawn observations_tsan_worker(voidptr(unsafe { &args[i] }))
+	}
+	mut results := threads.wait()
+	defer {
+		unsafe {
+			threads.free()
+			results.free()
+		}
+	}
+	assert results.len == worker_count
+	for i := 0; i < worker_count; i++ {
+		assert results[i] && args[i].ok
+	}
+}
