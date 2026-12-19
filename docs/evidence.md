@@ -1,18 +1,13 @@
-# Evidence and Reproducibility
+# Evidence & Reproducibility — `radoxv/observations`
 
-`tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per
-invocation. Resolved views, observation JSONL shards, contract-mutant plans,
-native output, toolchain/commit metadata, and exit status remain isolated per
-run. Never mix shards across invocations or reuse stale evidence from an
-earlier commit.
+## Local & CI Evidence
 
-For authenticated local DRIFT runs via `tools/drift/run-drift.sh`, verify the
-upstream DRIFT release binary signature/provenance first, then record its
-executable SHA-256 in `tools/drift/cli.sha256` (ignored/owner-managed).
-`tools/verify_drift.py` verifies the executable digest and `tools/drift/cli-version`
-before invoking the CLI.
+- `tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per invocation with resolved contract views, observation shards, toolchain metadata, commit SHA, and exit status.
+- Never mix or reuse stale shards across commits or fabricate observations.
+- Verify vendored bridge integrity via `make bridge-provenance` (`sha256sum -c tools/drift/bridges/drift_v/PROVENANCE.sha256`).
+- Run the repository verification targets (`make check` or individual `make` gates) and attach the current HEAD output to PRs and release handoffs.
 
-`bash tools/drift/run-drift.sh pilot` runs the local DRIFT gate;
-`bash tools/drift/run-drift.sh release` requests the explicit release phase.
-Neither replaces a protected CI workflow or independent black-box acceptance.
-Missing evidence is always a blocker, never a silent waiver.
+## Claim Integrity
+
+- Passing checks prove only the exercised cases, fixtures, and platforms; missing evidence is a blocker, not a waiver.
+- Release closeout and scoped completion claims should be verified against current HEAD Git, CI, and DRIFT receipts (for example with [Assertide](https://github.com/rad-ox/assertide), which carries no approval authority).
