@@ -3010,10 +3010,7 @@ pub fn (c Covariance) copy_into(mut dst []f64) !int {
 // in R and all pivots satisfy tol and chol_cancel_eps (avoids Bareiss on exact dyadic
 // ill-conditioned matrices such as 59x59 bidiagonal covariances).
 fn check_exact_cholesky_f64_into(mat []f64, n int, tol f64, mut l []f64) bool {
-	mut cand := []f64{len: n * n, cap: n * n}
-	defer {
-		unsafe { cand.free() }
-	}
+	mut cand := [max_covariance_dim * max_covariance_dim]f64{}
 	for i := 0; i < n; i++ {
 		for j := 0; j < i; j++ {
 			mut acc := 0.0
@@ -4015,6 +4012,18 @@ pub fn (c Covariance) add(other Covariance) !Covariance {
 			unsafe { data.free() }
 		}
 	}
+	tol_out := c.add_covariance_entries(other, mut data)!
+	ok = true
+	return Covariance{
+		n:       c.n
+		valid:   true
+		psd_tol: tol_out
+		data:    data
+	}
+}
+
+// Writes private scratch for two validated, same-dimension covariances.
+fn (c Covariance) add_covariance_entries(other Covariance, mut data []f64) !f64 {
 	for i := 0; i < c.data.len; i++ {
 		s := c.data[i] + other.data[i]
 		if !math.is_finite(s) {
@@ -4065,13 +4074,7 @@ pub fn (c Covariance) add(other Covariance) !Covariance {
 			}
 		}
 	}
-	ok = true
-	return Covariance{
-		n:       c.n
-		valid:   true
-		psd_tol: tol_out
-		data:    data
-	}
+	return tol_out
 }
 
 // scale_linear computes factor^2 * c for linear state scaling y = factor * x.
@@ -4969,39 +4972,27 @@ pub fn fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f6
 			return errors.new_literal(err_nan_or_inf, .invalid_input, 'mean entries must be finite')
 		}
 	}
-	mut s_mat := cov_a.add(cov_b)!
-	defer {
-		s_mat.destroy()
-	}
-	mut l := []f64{len: dim * dim, cap: dim * dim}
-	defer {
-		unsafe { l.free() }
-	}
-	cholesky_factorize(s_mat.data, dim, 0.0, mut l)!
+	size := dim * dim
+	mut l_storage := [max_covariance_dim * max_covariance_dim]f64{}
+	// Cast fixed arrays directly; V can heap-promote addresses of their elements.
+	mut l := unsafe { covariance_scratch_view(voidptr(l_storage), size) }
+	mut t1_storage := [max_covariance_dim * max_covariance_dim]f64{}
+	mut t1 := unsafe { covariance_scratch_view(voidptr(t1_storage), size) }
+	// Reuse t1 for the innovation, l for the Joseph result, and x for the staged mean.
+	_ = cov_a.add_covariance_entries(cov_b, mut t1)!
+	cholesky_factorize(t1, dim, 0.0, mut l)!
 	// Solve S * K_a^T = cov_a and S * K_b^T = cov_b using the same Cholesky factor L
 	// to avoid catastrophic cancellation in (I - K_a).
-	mut k_a := []f64{len: dim * dim, cap: dim * dim}
-	defer {
-		unsafe { k_a.free() }
-	}
-	mut k_b := []f64{len: dim * dim, cap: dim * dim}
-	defer {
-		unsafe { k_b.free() }
-	}
-	mut y := []f64{len: dim, cap: dim}
-	defer {
-		unsafe { y.free() }
-	}
-	mut x := []f64{len: dim, cap: dim}
-	defer {
-		unsafe { x.free() }
-	}
+	mut k_a_storage := [max_covariance_dim * max_covariance_dim]f64{}
+	mut k_b_storage := [max_covariance_dim * max_covariance_dim]f64{}
+	mut y_storage := [max_covariance_dim]f64{}
+	mut x_storage := [max_covariance_dim]f64{}
+	mut k_a := unsafe { covariance_scratch_view(voidptr(k_a_storage), size) }
+	mut k_b := unsafe { covariance_scratch_view(voidptr(k_b_storage), size) }
+	mut y := unsafe { covariance_scratch_view(voidptr(y_storage), dim) }
+	mut x := unsafe { covariance_scratch_view(voidptr(x_storage), dim) }
 	cholesky_solve_gain(l, cov_a.data, dim, mut y, mut x, mut k_a)!
 	cholesky_solve_gain(l, cov_b.data, dim, mut y, mut x, mut k_b)!
-	mut tmp_mean := []f64{len: dim, cap: dim}
-	defer {
-		unsafe { tmp_mean.free() }
-	}
 	mut all_equal := true
 	for i := 0; i < dim; i++ {
 		if mean_a[i] != mean_b[i] {
@@ -5011,7 +5002,7 @@ pub fn fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f6
 	}
 	if all_equal {
 		for i := 0; i < dim; i++ {
-			tmp_mean[i] = mean_a[i]
+			x[i] = mean_a[i]
 		}
 	} else {
 		for i := 0; i < dim; i++ {
@@ -5033,18 +5024,11 @@ pub fn fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f6
 			if !math.is_finite(m) {
 				return errors.new_literal(err_overflow, .invalid_input, 'overflow in fused mean')
 			}
-			tmp_mean[i] = m
+			x[i] = m
 		}
 	}
 	// Joseph form: K_b * cov_a * K_b^T + K_a * cov_b * K_a^T
-	mut t1 := []f64{len: dim * dim, cap: dim * dim}
-	defer {
-		unsafe { t1.free() }
-	}
-	mut t2 := []f64{len: dim * dim, cap: dim * dim}
-	defer {
-		unsafe { t2.free() }
-	}
+	mut t2 := [max_covariance_dim * max_covariance_dim]f64{}
 	for i := 0; i < dim; i++ {
 		for j := 0; j < dim; j++ {
 			mut acc1 := new_acc_wrapped()!
@@ -5074,10 +5058,6 @@ pub fn fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f6
 			t2[i * dim + j] = v2
 		}
 	}
-	mut joseph := []f64{len: dim * dim, cap: dim * dim}
-	defer {
-		unsafe { joseph.free() }
-	}
 	for i := 0; i < dim; i++ {
 		for j := i; j < dim; j++ {
 			mut acc := new_acc_wrapped()!
@@ -5098,13 +5078,26 @@ pub fn fuse_covariance_gaussian_into(mean_a []f64, cov_a Covariance, mean_b []f6
 			if !math.is_finite(v) {
 				return errors.new_literal(err_overflow, .invalid_input, 'overflow in Joseph covariance update')
 			}
-			joseph[i * dim + j] = v
-			joseph[j * dim + i] = v
+			l[i * dim + j] = v
+			l[j * dim + i] = v
 		}
 	}
-	fused_cov := new_covariance(dim, joseph, cfg)!
+	fused_cov := new_covariance(dim, l, cfg)!
 	for i := 0; i < dim; i++ {
-		dst_mean[i] = tmp_mean[i]
+		dst_mean[i] = x[i]
 	}
 	return fused_cov
+}
+
+@[unsafe]
+fn covariance_scratch_view(data voidptr, len int) []f64 {
+	return unsafe {
+		[]f64(array{
+			data:         data
+			len:          len
+			cap:          len
+			element_size: int(sizeof(f64))
+			flags:        .nofree | .nogrow
+		})
+	}
 }

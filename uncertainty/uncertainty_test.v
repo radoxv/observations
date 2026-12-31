@@ -309,6 +309,36 @@ fn test_covariance_validation_and_operations() ! {
 	check_iso64_ops(iso64)!
 }
 
+fn test_gaussian_fusion_at_max_dimension_with_shifted_mean_overlap() ! {
+	dim := max_covariance_dim
+	mut cov := new_isotropic_covariance(dim, 2.0)!
+	defer {
+		cov.destroy()
+	}
+	mut shared_mean := []f64{len: dim + 1, init: f64(index + 1)}
+	mean_b := []f64{len: dim, init: 3.0 * f64(index + 1)}
+	defer {
+		unsafe {
+			shared_mean.free()
+			mean_b.free()
+		}
+	}
+	mean_a := unsafe { shared_mean[..dim] }
+	mut dst := unsafe { shared_mean[1..] }
+	mut fused := fuse_covariance_gaussian_into(mean_a, cov, mean_b, cov, mut dst,
+		CovarianceConfig{})!
+	defer {
+		fused.destroy()
+	}
+	assert shared_mean[0] == 1.0
+	assert fused.dim() == dim
+	for i in 0 .. dim {
+		assert shared_mean[i + 1] == 2.0 * f64(i + 1)
+		assert fused.at(i, i)! == 1.0
+	}
+	assert fused.at(0, dim - 1)! == 0.0
+}
+
 fn test_uncertainty_tagged_union_and_gaussian_fusion() ! {
 	mut u_std := from_std_dev(3.0)!
 	defer {
