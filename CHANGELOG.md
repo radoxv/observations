@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Use bounded stack scratch for covariance fusion and exact Cholesky verification, preserving fused-mean aliasing and error atomicity.
+- Upgrade the lint policy to vlint 0.5.4, DRIFT to 0.19.0, and shared workflows to v1.0.11.
 
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 - **CI & Concurrency (`observations_test.v`, `Makefile`, `.github/workflows/ci.yml`, `docs/testing.md`, `README.md`):** add multi-threaded `spawn` ThreadSanitizer tests under `-gc none`, add `make tsan` and `make check-ci`, and enable `run_tsan: true` in CI.
