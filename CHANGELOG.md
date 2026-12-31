@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.3.3
+
 - Split double-double Cholesky downdates into private solve, residual certification, and rotation phases without changing behavior.
 - Use bounded stack scratch for covariance fusion and exact Cholesky verification, preserving fused-mean aliasing and error atomicity.
 - Upgrade the lint policy to vlint 0.5.4, DRIFT to 0.19.0, and shared workflows to v1.0.11.
