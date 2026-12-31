@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 75% line coverage per executable library source file.
+
 ## 0.3.3
 
 - Split double-double Cholesky downdates into private solve, residual certification, and rotation phases without changing behavior.

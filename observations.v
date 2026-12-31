@@ -38,9 +38,11 @@ pub:
 // validate verifies max_age >= 0 and usability != .unset without mutating p.
 pub fn (p ReadPolicy) validate() ! {
 	if i64(p.max_age) < 0 {
-		return errors.new_literal(err_invalid_limit, .invalid_input, 'max_age cannot be negative')
+		err := errors.new_literal(err_invalid_limit, .invalid_input, 'max_age cannot be negative')
+		return err
 	}
 	if p.usability == .unset {
-		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset usability policy')
+		err := errors.new_literal(err_invalid_policy, .invalid_input, 'unset usability policy')
+		return err
 	}
 }
