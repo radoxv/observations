@@ -2037,466 +2037,399 @@ fn cholesky_downdate_fallback(l_in []f64, n int, alpha f64, v []f64, dd_rho_sq C
 }
 
 // 106-bit Double-Double O(d^2) dchdd downdate for ill-conditioned L or near-boundary rho_sq.
-// Solves L q = v using exact Shewchuk row expansion before scaling by alpha so deep
-// cancellation in a row cannot lose small surviving terms or invert PSD classification.
-fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) ! {
-	max_terms_per_q := 16
-	mut q_pool := []CholTerm{len: n * max_terms_per_q, cap: n * max_terms_per_q}
-	defer {
-		unsafe { q_pool.free() }
+const downdate_terms_per_q = 16
+
+struct DowndateExpansion {
+mut:
+	terms [chol_max_exp_buf]CholTerm
+}
+
+struct DowndateSolve {
+mut:
+	q_len [max_covariance_dim]int
+	q     [max_covariance_dim]CholDD
+	err_q [max_covariance_dim]CholDD
+}
+
+fn (mut row_buf DowndateExpansion) compress(rn int) int {
+	mut cq := row_buf.terms[rn - 1]
+	mut bottom := rn - 1
+	for idx := rn - 2; idx >= 0; idx-- {
+		hi, lo := chol_term_two_sum(cq, row_buf.terms[idx])
+		if lo.m != 0.0 {
+			row_buf.terms[bottom] = hi
+			bottom--
+			cq = lo
+		} else {
+			cq = hi
+		}
 	}
-	mut q_len := [max_covariance_dim]int{}
-	mut q := [max_covariance_dim]CholDD{}
-	mut err_q := [max_covariance_dim]CholDD{}
-	mut row_buf := [chol_max_exp_buf]CholTerm{}
-	mut needs_exact_bi := false
-	for i := 0; i < n; i++ {
-		mut rn := 0
-		vi := chol_term_from_scaled(v[i], 0)
-		mut has_term := vi.m != 0.0
-		if vi.m != 0.0 {
-			row_buf[0] = vi
-			rn = 1
+	row_buf.terms[bottom] = cq
+	mut top := 0
+	for idx := bottom + 1; idx < rn; idx++ {
+		hi, lo := chol_term_two_sum(row_buf.terms[idx], cq)
+		if lo.m != 0.0 {
+			row_buf.terms[top] = lo
+			top++
 		}
-		row_off := i * n
-		mut row_err := CholDD{}
-		for k := 0; k < i && !needs_exact_bi; k++ {
-			lik := l_in[row_off + k]
-			ql := q_len[k]
-			if lik == 0.0 || ql == 0 {
-				continue
+		cq = hi
+	}
+	if cq.m != 0.0 {
+		row_buf.terms[top] = cq
+		top++
+	}
+	return top
+}
+
+fn (mut row_buf DowndateExpansion) add_term(rn int, t CholTerm) int {
+	if t.m == 0.0 {
+		return rn
+	}
+	if rn >= chol_max_exp_buf - 1 {
+		return -1
+	}
+	mut cur := t
+	mut out := 0
+	for idx := 0; idx < rn; idx++ {
+		hi, lo := chol_term_two_sum(cur, row_buf.terms[idx])
+		if lo.m != 0.0 {
+			row_buf.terms[out] = lo
+			out++
+		}
+		cur = hi
+	}
+	if cur.m != 0.0 {
+		if out >= chol_max_exp_buf {
+			return -1
+		}
+		row_buf.terms[out] = cur
+		out++
+	}
+	if out >= chol_compress_trigger {
+		out = row_buf.compress(out)
+		if out >= chol_max_exp_buf - 2 {
+			return -1
+		}
+	}
+	return out
+}
+
+fn accumulate_downdate_row(l_in []f64, n int, vi_f64 f64, i int, solve &DowndateSolve, q_pool []CholTerm, mut row_buf DowndateExpansion) (int, CholDD, bool) {
+	mut rn := 0
+	vi := chol_term_from_scaled(vi_f64, 0)
+	mut has_term := vi.m != 0.0
+	if vi.m != 0.0 {
+		row_buf.terms[0] = vi
+		rn = 1
+	}
+	row_off := i * n
+	mut row_err := CholDD{}
+	for k := 0; k < i; k++ {
+		lik := l_in[row_off + k]
+		ql := solve.q_len[k]
+		if lik == 0.0 || ql == 0 {
+			continue
+		}
+		if solve.err_q[k].hi > 0.0 {
+			row_err = chol_dd_add(row_err, chol_dd_mul(chol_dd_from_f64(math.abs(lik)),
+				solve.err_q[k]))
+		}
+		q_base := k * downdate_terms_per_q
+		for qi_idx := 0; qi_idx < ql; qi_idx++ {
+			qt := q_pool[q_base + qi_idx]
+			h_hi, h_lo := chol_prod_terms(-lik, qt.m, qt.exp)
+			if h_hi.m != 0.0 {
+				has_term = true
 			}
-			if err_q[k].hi > 0.0 {
-				row_err = chol_dd_add(row_err, chol_dd_mul(chol_dd_from_f64(math.abs(lik)),
-					err_q[k]))
-			}
-			q_base := k * max_terms_per_q
-			for qi_idx := 0; qi_idx < ql && !needs_exact_bi; qi_idx++ {
-				qt := q_pool[q_base + qi_idx]
-				h_hi, h_lo := chol_prod_terms(-lik, qt.m, qt.exp)
-				if h_hi.m != 0.0 {
-					has_term = true
-				}
-				adds := [h_lo, h_hi]!
-				for t in adds {
-					if t.m == 0.0 {
-						continue
-					}
-					if rn >= chol_max_exp_buf - 1 {
-						needs_exact_bi = true
-						break
-					}
-					mut cur := t
-					mut out := 0
-					for idx := 0; idx < rn; idx++ {
-						hi, lo := chol_term_two_sum(cur, row_buf[idx])
-						if lo.m != 0.0 {
-							row_buf[out] = lo
-							out++
-						}
-						cur = hi
-					}
-					if cur.m != 0.0 {
-						if out >= chol_max_exp_buf {
-							needs_exact_bi = true
-							break
-						}
-						row_buf[out] = cur
-						out++
-					}
-					rn = out
-					if rn >= chol_compress_trigger {
-						mut cq := row_buf[rn - 1]
-						mut bottom := rn - 1
-						for idx := rn - 2; idx >= 0; idx-- {
-							hi, lo := chol_term_two_sum(cq, row_buf[idx])
-							if lo.m != 0.0 {
-								row_buf[bottom] = hi
-								bottom--
-								cq = lo
-							} else {
-								cq = hi
-							}
-						}
-						row_buf[bottom] = cq
-						mut top := 0
-						for idx := bottom + 1; idx < rn; idx++ {
-							hi, lo := chol_term_two_sum(row_buf[idx], cq)
-							if lo.m != 0.0 {
-								row_buf[top] = lo
-								top++
-							}
-							cq = hi
-						}
-						if cq.m != 0.0 {
-							row_buf[top] = cq
-							top++
-						}
-						rn = top
-						if rn >= chol_max_exp_buf - 2 {
-							needs_exact_bi = true
-							break
-						}
-					}
+			adds := [h_lo, h_hi]!
+			for t in adds {
+				rn = row_buf.add_term(rn, t)
+				if rn < 0 {
+					return rn, row_err, has_term
 				}
 			}
 		}
-		if needs_exact_bi {
-			break
+	}
+	if rn > 1 {
+		rn = row_buf.compress(rn)
+	}
+	return rn, row_err, has_term
+}
+
+fn divide_downdate_row(lii f64, i int, rn int, has_term bool, initial_err CholDD, row_buf &DowndateExpansion, mut solve DowndateSolve, mut q_pool []CholTerm) bool {
+	mut row_err := initial_err
+	ml, el := math.frexp(lii)
+	q_base := i * downdate_terms_per_q
+	mut q_cnt := 0
+	mut div_inexact := false
+	keep_min := if rn > downdate_terms_per_q / 2 { rn - (downdate_terms_per_q / 2) } else { 0 }
+	for k_idx := 0; k_idx < keep_min; k_idx++ {
+		row_err = chol_dd_add(row_err, CholDD{
+			hi:  math.abs(row_buf.terms[k_idx].m)
+			lo:  0.0
+			exp: row_buf.terms[k_idx].exp
+		})
+	}
+	for k_idx := rn - 1; k_idx >= keep_min; k_idx-- {
+		src_t := row_buf.terms[k_idx]
+		td := chol_dd_div_f64(CholDD{
+			hi:  src_t.m
+			lo:  0.0
+			exp: src_t.exp
+		}, lii)
+		if td.lo != 0.0 {
+			div_inexact = true
+		} else {
+			chk := math.fma(math.ldexp(td.hi, td.exp + el - src_t.exp), ml, -src_t.m)
+			if chk != 0.0 {
+				div_inexact = true
+			}
 		}
-		if rn > 1 {
-			mut cq := row_buf[rn - 1]
-			mut bottom := rn - 1
-			for idx := rn - 2; idx >= 0; idx-- {
-				hi, lo := chol_term_two_sum(cq, row_buf[idx])
-				if lo.m != 0.0 {
-					row_buf[bottom] = hi
-					bottom--
-					cq = lo
-				} else {
-					cq = hi
-				}
+		if td.hi != 0.0 && q_cnt < downdate_terms_per_q {
+			q_pool[q_base + q_cnt] = CholTerm{
+				m:   td.hi
+				exp: td.exp
 			}
-			row_buf[bottom] = cq
-			mut top := 0
-			for idx := bottom + 1; idx < rn; idx++ {
-				hi, lo := chol_term_two_sum(row_buf[idx], cq)
-				if lo.m != 0.0 {
-					row_buf[top] = lo
-					top++
-				}
-				cq = hi
-			}
-			if cq.m != 0.0 {
-				row_buf[top] = cq
-				top++
-			}
-			rn = top
+			q_cnt++
 		}
-		lii := l_in[row_off + i]
-		ml, el := math.frexp(lii)
-		q_base := i * max_terms_per_q
-		mut q_cnt := 0
-		mut div_inexact := false
-		keep_min := if rn > max_terms_per_q / 2 { rn - (max_terms_per_q / 2) } else { 0 }
-		for k_idx := 0; k_idx < keep_min; k_idx++ {
-			row_err = chol_dd_add(row_err, CholDD{
-				hi:  math.abs(row_buf[k_idx].m)
+		if td.lo != 0.0 && q_cnt < downdate_terms_per_q {
+			q_pool[q_base + q_cnt] = chol_term_from_scaled(td.lo, td.exp)
+			q_cnt++
+		}
+	}
+	solve.q_len[i] = q_cnt
+	mut qi := CholDD{}
+	if q_cnt >= 1 {
+		qi = CholDD{
+			hi:  q_pool[q_base].m
+			lo:  0.0
+			exp: q_pool[q_base].exp
+		}
+		if q_cnt >= 2 {
+			qi = chol_dd_add(qi, CholDD{
+				hi:  q_pool[q_base + 1].m
 				lo:  0.0
-				exp: row_buf[k_idx].exp
+				exp: q_pool[q_base + 1].exp
 			})
 		}
-		for k_idx := rn - 1; k_idx >= keep_min; k_idx-- {
-			src_t := row_buf[k_idx]
-			td := chol_dd_div_f64(CholDD{
-				hi:  src_t.m
-				lo:  0.0
-				exp: src_t.exp
-			}, lii)
-			if td.lo != 0.0 {
-				div_inexact = true
-			} else {
-				chk := math.fma(math.ldexp(td.hi, td.exp + el - src_t.exp), ml, -src_t.m)
-				if chk != 0.0 {
-					div_inexact = true
-				}
-			}
-			if td.hi != 0.0 && q_cnt < max_terms_per_q {
-				q_pool[q_base + q_cnt] = CholTerm{
-					m:   td.hi
-					exp: td.exp
-				}
-				q_cnt++
-			}
-			if td.lo != 0.0 && q_cnt < max_terms_per_q {
-				q_pool[q_base + q_cnt] = chol_term_from_scaled(td.lo, td.exp)
-				q_cnt++
-			}
-		}
-		q_len[i] = q_cnt
-		mut qi := CholDD{}
-		if q_cnt >= 1 {
-			qi = CholDD{
-				hi:  q_pool[q_base].m
-				lo:  0.0
-				exp: q_pool[q_base].exp
-			}
-			if q_cnt >= 2 {
-				qi = chol_dd_add(qi, CholDD{
-					hi:  q_pool[q_base + 1].m
-					lo:  0.0
-					exp: q_pool[q_base + 1].exp
-				})
-			}
-		}
-		q[i] = qi
-		if div_inexact && q_cnt > 0 {
-			local_err := CholDD{
-				hi:  0.5
-				lo:  0.0
-				exp: q_pool[q_base].exp - 99
-			}
-			row_err = chol_dd_add(row_err, chol_dd_mul(chol_dd_from_f64(lii), local_err))
-		}
-		if row_err.hi > 0.0 {
-			err_q[i] = chol_dd_div_f64(row_err, lii)
-		}
-		if has_term && rn == 0 && row_err.hi > 0.0 {
-			needs_exact_bi = true
-			break
-		}
-		// Escalate to exact PsdBigInt triangular solve whenever componentwise uncertainty
-		// leaves fewer than 64 bits of relative accuracy on q[i] (which can corrupt downstream
-		// Givens rotations even when rho_unc is tiny, e.g. Adv-R3 #5).
-		if err_q[i].hi > 0.0 && (q[i].hi == 0.0 || q[i].exp - err_q[i].exp < 64) {
-			needs_exact_bi = true
-			break
-		}
 	}
-	if !needs_exact_bi {
-		// Also escalate if sqrt(alpha) * err_q[i] * max|L| could perturb a rotation entry above 2^-64 * min_diag(L).
-		sa_chk := chol_dd_sqrt(chol_dd_from_f64(alpha))
-		mut max_l_exp := -10000
-		mut min_d_exp := 10000
-		for i := 0; i < n; i++ {
-			d_dd := chol_dd_from_f64(l_in[i * n + i])
-			if d_dd.hi > 0.0 && d_dd.exp < min_d_exp {
-				min_d_exp = d_dd.exp
-			}
-			for k := 0; k <= i; k++ {
-				e_dd := chol_dd_from_f64(l_in[i * n + k])
-				if e_dd.hi != 0.0 && e_dd.exp > max_l_exp {
-					max_l_exp = e_dd.exp
-				}
-			}
+	solve.q[i] = qi
+	if div_inexact && q_cnt > 0 {
+		local_err := CholDD{
+			hi:  0.5
+			lo:  0.0
+			exp: q_pool[q_base].exp - 99
 		}
-		for i := 0; i < n; i++ {
-			if err_q[i].hi > 0.0 && sa_chk.exp + err_q[i].exp + max_l_exp >= min_d_exp - 64 {
-				needs_exact_bi = true
-				break
-			}
-		}
+		row_err = chol_dd_add(row_err, chol_dd_mul(chol_dd_from_f64(lii), local_err))
 	}
-	eps_dd := chol_dd_from_f64(chol_cancel_eps)
-	mut dd_rho_sq := CholDD{}
-	if !needs_exact_bi {
-		// Check whether propagated DD solve error could affect rho classification.
-		alpha_dd := chol_dd_from_f64(alpha)
-		mut rho_unc := CholDD{}
-		for i := 0; i < n; i++ {
-			if err_q[i].hi > 0.0 {
-				aq := if q[i].hi < 0.0 { chol_dd_neg(q[i]) } else { q[i] }
-				// |(q + e)^2 - q^2| <= 2|q|e + e^2
-				term_u := chol_dd_add(chol_dd_mul(chol_dd_from_f64(2.0), chol_dd_mul(aq,
-					err_q[i])), chol_dd_mul(err_q[i], err_q[i]))
-				rho_unc = chol_dd_add(rho_unc, chol_dd_mul(alpha_dd, term_u))
-			}
-		}
-		// Compute rho_sq via exact Shewchuk sum of 1.0 - alpha * sum (q_i)^2 (using q_pool terms),
-		// escalating cleanly to exact PsdBigInt if compression cannot keep rho_buf within capacity.
-		mut rho_buf := [chol_max_exp_buf]CholTerm{}
-		rho_buf[0] = chol_term_from_scaled(1.0, 0)
-		mut rho_n := 1
-		for i := 0; i < n && !needs_exact_bi; i++ {
-			ql := q_len[i]
-			if ql == 0 {
-				continue
-			}
-			q_base := i * max_terms_per_q
-			for a_idx := 0; a_idx < ql && !needs_exact_bi; a_idx++ {
-				ta := q_pool[q_base + a_idx]
-				for b_idx := a_idx; b_idx < ql && !needs_exact_bi; b_idx++ {
-					tb := q_pool[q_base + b_idx]
-					extra_e := ta.exp + tb.exp + if a_idx == b_idx { 0 } else { 1 }
-					qq_hi, qq_lo := chol_prod_terms(ta.m, tb.m, extra_e)
-					p1_hi, p1_lo := chol_prod_terms(-alpha, qq_hi.m, qq_hi.exp)
-					p2_hi, p2_lo := chol_prod_terms(-alpha, qq_lo.m, qq_lo.exp)
-					adds := [p1_lo, p1_hi, p2_lo, p2_hi]!
-					for t in adds {
-						if t.m == 0.0 {
-							continue
-						}
-						if rho_n >= chol_max_exp_buf - 1 {
-							needs_exact_bi = true
-							break
-						}
-						mut cur := t
-						mut out := 0
-						for idx := 0; idx < rho_n; idx++ {
-							hi, lo := chol_term_two_sum(cur, rho_buf[idx])
-							if lo.m != 0.0 {
-								rho_buf[out] = lo
-								out++
-							}
-							cur = hi
-						}
-						if cur.m != 0.0 {
-							if out >= chol_max_exp_buf {
-								needs_exact_bi = true
-								break
-							}
-							rho_buf[out] = cur
-							out++
-						}
-						rho_n = out
-						if rho_n >= chol_compress_trigger {
-							mut cq := rho_buf[rho_n - 1]
-							mut bottom := rho_n - 1
-							for idx := rho_n - 2; idx >= 0; idx-- {
-								hi, lo := chol_term_two_sum(cq, rho_buf[idx])
-								if lo.m != 0.0 {
-									rho_buf[bottom] = hi
-									bottom--
-									cq = lo
-								} else {
-									cq = hi
-								}
-							}
-							rho_buf[bottom] = cq
-							mut top := 0
-							for idx := bottom + 1; idx < rho_n; idx++ {
-								hi, lo := chol_term_two_sum(rho_buf[idx], cq)
-								if lo.m != 0.0 {
-									rho_buf[top] = lo
-									top++
-								}
-								cq = hi
-							}
-							if cq.m != 0.0 {
-								rho_buf[top] = cq
-								top++
-							}
-							rho_n = top
-							if rho_n >= chol_max_exp_buf - 2 {
-								needs_exact_bi = true
-								break
-							}
-						}
-					}
-				}
-			}
-		}
-		if !needs_exact_bi {
-			if rho_n > 1 {
-				mut cq := rho_buf[rho_n - 1]
-				mut bottom := rho_n - 1
-				for idx := rho_n - 2; idx >= 0; idx-- {
-					hi, lo := chol_term_two_sum(cq, rho_buf[idx])
-					if lo.m != 0.0 {
-						rho_buf[bottom] = hi
-						bottom--
-						cq = lo
-					} else {
-						cq = hi
-					}
-				}
-				rho_buf[bottom] = cq
-				mut top := 0
-				for idx := bottom + 1; idx < rho_n; idx++ {
-					hi, lo := chol_term_two_sum(rho_buf[idx], cq)
-					if lo.m != 0.0 {
-						rho_buf[top] = lo
-						top++
-					}
-					cq = hi
-				}
-				if cq.m != 0.0 {
-					rho_buf[top] = cq
-					top++
-				}
-				rho_n = top
-			}
-			if rho_n >= 1 {
-				dd_rho_sq = CholDD{
-					hi:  rho_buf[rho_n - 1].m
-					lo:  0.0
-					exp: rho_buf[rho_n - 1].exp
-				}
-				if rho_n >= 2 {
-					dd_rho_sq = chol_dd_add(dd_rho_sq, CholDD{
-						hi:  rho_buf[rho_n - 2].m
-						lo:  0.0
-						exp: rho_buf[rho_n - 2].exp
-					})
-				}
-			}
-			// Compare purely in exponent-separated CholDD domain (no premature f64 narrowing/underflow).
-			// Escalate to exact PsdBigInt solve whenever uncertainty band straddles 0 or chol_cancel_eps,
-			// or when dd_rho_sq lies within 2^-80 relative of chol_cancel_eps (where truncated expansion
-			// terms below 106 bits can decide strict inequality).
-			diff_eps := chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd))
-			if dd_rho_sq.hi > 0.0 && (diff_eps.hi == 0.0 || dd_rho_sq.exp - diff_eps.exp >= 80) {
-				needs_exact_bi = true
-			} else if rho_unc.hi != 0.0 {
-				ten_unc := chol_dd_mul(chol_dd_from_f64(10.0), rho_unc)
-				if rho_unc.exp >= -52 || chol_dd_cmp_abs(dd_rho_sq, ten_unc) <= 0
-					|| chol_dd_cmp_abs(diff_eps, ten_unc) <= 0 {
-					needs_exact_bi = true
-				}
-			}
-		}
+	if row_err.hi > 0.0 {
+		solve.err_q[i] = chol_dd_div_f64(row_err, lii)
 	}
-	mut rho_certified_gt_eps := false
-	if needs_exact_bi {
-		ex := cholesky_solve_exact_bi(l_in, n, v, alpha, true)
-		if ex.rho_sign < 0 {
-			return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
-		}
-		if !ex.rho_gt_eps {
-			return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
-		}
-		dd_rho_sq = ex.rho_dd
-		rho_certified_gt_eps = true
-		for i := 0; i < n; i++ {
-			q[i] = ex.q_dd[i]
-		}
-	} else {
-		mut has_nonzero_q := false
-		for i := 0; i < n; i++ {
-			if q[i].hi != 0.0 {
-				has_nonzero_q = true
-				break
-			}
-		}
-		if !has_nonzero_q {
-			for i := 0; i < n; i++ {
-				row := i * n
-				for j := 0; j <= i; j++ {
-					l_out[row + j] = l_in[row + j]
-				}
-				for j := i + 1; j < n; j++ {
-					l_out[row + j] = 0.0
-				}
-			}
-			return
-		}
-		if dd_rho_sq.hi < 0.0 {
-			return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
-		}
-		if dd_rho_sq.hi == 0.0 || chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd)).hi <= 0.0 {
-			return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
-		}
+	if has_term && rn == 0 && row_err.hi > 0.0 {
+		return true
 	}
+	// Escalate to exact PsdBigInt triangular solve whenever componentwise uncertainty
+	// leaves fewer than 64 bits of relative accuracy on solve.q[i] (which can corrupt downstream
+	// Givens rotations even when rho_unc is tiny, e.g. Adv-R3 #5).
+	if solve.err_q[i].hi > 0.0 && (solve.q[i].hi == 0.0 || solve.q[i].exp - solve.err_q[i].exp < 64) {
+		return true
+	}
+	return false
+}
 
+fn downdate_solve_needs_exact(l_in []f64, n int, v []f64, mut solve DowndateSolve, mut q_pool []CholTerm) bool {
+	// Solve L q = v before scaling by alpha so cancellation cannot invert PSD classification.
+	mut row_buf := DowndateExpansion{}
+	mut row := unsafe { __addr(row_buf) }
+	for i := 0; i < n; i++ {
+		rn, row_err, has_term := accumulate_downdate_row(l_in, n, v[i], i, solve, q_pool, mut row)
+		if rn < 0 || divide_downdate_row(l_in[i * n + i], i, rn, has_term, row_err, row, mut solve, mut q_pool) {
+			return true
+		}
+	}
+	return false
+}
+
+fn downdate_rotation_needs_exact(l_in []f64, n int, alpha f64, solve &DowndateSolve) bool {
+	// Also escalate if sqrt(alpha) * solve.err_q[i] * max|L| could perturb a rotation entry above 2^-64 * min_diag(L).
+	sa_chk := chol_dd_sqrt(chol_dd_from_f64(alpha))
+	mut max_l_exp := -10000
+	mut min_d_exp := 10000
+	for i := 0; i < n; i++ {
+		d_dd := chol_dd_from_f64(l_in[i * n + i])
+		if d_dd.hi > 0.0 && d_dd.exp < min_d_exp {
+			min_d_exp = d_dd.exp
+		}
+		for k := 0; k <= i; k++ {
+			e_dd := chol_dd_from_f64(l_in[i * n + k])
+			if e_dd.hi != 0.0 && e_dd.exp > max_l_exp {
+				max_l_exp = e_dd.exp
+			}
+		}
+	}
+	for i := 0; i < n; i++ {
+		if solve.err_q[i].hi > 0.0 && sa_chk.exp + solve.err_q[i].exp + max_l_exp >= min_d_exp - 64 {
+			return true
+		}
+	}
+	return false
+}
+
+fn downdate_rho_uncertainty(n int, alpha f64, solve &DowndateSolve) CholDD {
+	// Check whether propagated DD solve error could affect rho classification.
+	alpha_dd := chol_dd_from_f64(alpha)
+	mut rho_unc := CholDD{}
+	for i := 0; i < n; i++ {
+		if solve.err_q[i].hi > 0.0 {
+			aq := if solve.q[i].hi < 0.0 { chol_dd_neg(solve.q[i]) } else { solve.q[i] }
+			// |(q + e)^2 - q^2| <= 2|q|e + e^2
+			term_u := chol_dd_add(chol_dd_mul(chol_dd_from_f64(2.0), chol_dd_mul(aq,
+				solve.err_q[i])), chol_dd_mul(solve.err_q[i], solve.err_q[i]))
+			rho_unc = chol_dd_add(rho_unc, chol_dd_mul(alpha_dd, term_u))
+		}
+	}
+	return rho_unc
+}
+
+fn certify_downdate_rho(n int, alpha f64, eps_dd CholDD, solve &DowndateSolve, q_pool []CholTerm) (CholDD, bool) {
+	rho_unc := downdate_rho_uncertainty(n, alpha, solve)
+	// Compute rho_sq via exact Shewchuk sum of 1.0 - alpha * sum (q_i)^2 (using q_pool terms),
+	// escalating cleanly to exact PsdBigInt if compression cannot keep rho_buf within capacity.
+	mut rho_buf := DowndateExpansion{}
+	mut rho := unsafe { __addr(rho_buf) }
+	rho.terms[0] = chol_term_from_scaled(1.0, 0)
+	mut rho_n := 1
+	for i := 0; i < n; i++ {
+		ql := solve.q_len[i]
+		if ql == 0 {
+			continue
+		}
+		q_base := i * downdate_terms_per_q
+		for a_idx := 0; a_idx < ql; a_idx++ {
+			ta := q_pool[q_base + a_idx]
+			for b_idx := a_idx; b_idx < ql; b_idx++ {
+				tb := q_pool[q_base + b_idx]
+				extra_e := ta.exp + tb.exp + if a_idx == b_idx { 0 } else { 1 }
+				qq_hi, qq_lo := chol_prod_terms(ta.m, tb.m, extra_e)
+				p1_hi, p1_lo := chol_prod_terms(-alpha, qq_hi.m, qq_hi.exp)
+				p2_hi, p2_lo := chol_prod_terms(-alpha, qq_lo.m, qq_lo.exp)
+				adds := [p1_lo, p1_hi, p2_lo, p2_hi]!
+				for t in adds {
+					rho_n = rho.add_term(rho_n, t)
+					if rho_n < 0 {
+						return CholDD{}, true
+					}
+				}
+			}
+		}
+	}
+	if rho_n > 1 {
+		rho_n = rho.compress(rho_n)
+	}
+	mut dd_rho_sq := CholDD{}
+	if rho_n >= 1 {
+		dd_rho_sq = CholDD{
+			hi:  rho.terms[rho_n - 1].m
+			lo:  0.0
+			exp: rho.terms[rho_n - 1].exp
+		}
+		if rho_n >= 2 {
+			dd_rho_sq = chol_dd_add(dd_rho_sq, CholDD{
+				hi:  rho.terms[rho_n - 2].m
+				lo:  0.0
+				exp: rho.terms[rho_n - 2].exp
+			})
+		}
+	}
+	// Compare purely in exponent-separated CholDD domain (no premature f64 narrowing/underflow).
+	// Escalate to exact PsdBigInt solve whenever uncertainty band straddles 0 or chol_cancel_eps,
+	// or when dd_rho_sq lies within 2^-80 relative of chol_cancel_eps (where truncated expansion
+	// terms below 106 bits can decide strict inequality).
+	diff_eps := chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd))
+	if dd_rho_sq.hi > 0.0 && (diff_eps.hi == 0.0 || dd_rho_sq.exp - diff_eps.exp >= 80) {
+		return dd_rho_sq, true
+	} else if rho_unc.hi != 0.0 {
+		ten_unc := chol_dd_mul(chol_dd_from_f64(10.0), rho_unc)
+		if rho_unc.exp >= -52 || chol_dd_cmp_abs(dd_rho_sq, ten_unc) <= 0
+			|| chol_dd_cmp_abs(diff_eps, ten_unc) <= 0 {
+			return dd_rho_sq, true
+		}
+	}
+	return dd_rho_sq, false
+}
+
+fn solve_downdate_exact(l_in []f64, n int, v []f64, alpha f64, mut solve DowndateSolve) !CholDD {
+	ex := cholesky_solve_exact_bi(l_in, n, v, alpha, true)
+	if ex.rho_sign < 0 {
+		return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
+	}
+	if !ex.rho_gt_eps {
+		return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
+	}
+	for i := 0; i < n; i++ {
+		solve.q[i] = ex.q_dd[i]
+	}
+	return ex.rho_dd
+}
+
+fn downdate_has_nonzero_q(n int, solve &DowndateSolve) bool {
+	for i := 0; i < n; i++ {
+		if solve.q[i].hi != 0.0 {
+			return true
+		}
+	}
+	return false
+}
+
+fn copy_downdate_lower_triangle(l_in []f64, n int, mut l_out []f64) {
+	for i := 0; i < n; i++ {
+		row := i * n
+		for j := 0; j <= i; j++ {
+			l_out[row + j] = l_in[row + j]
+		}
+		for j := i + 1; j < n; j++ {
+			l_out[row + j] = 0.0
+		}
+	}
+}
+
+fn validate_downdate_rho(dd_rho_sq CholDD, eps_dd CholDD) ! {
+	if dd_rho_sq.hi < 0.0 {
+		return errors.new_literal(err_not_psd, .invalid_input, 'Cholesky rank-1 downdate is not positive semi-definite')
+	}
+	if dd_rho_sq.hi == 0.0 || chol_dd_add(dd_rho_sq, chol_dd_neg(eps_dd)).hi <= 0.0 {
+		return errors.new_literal(err_singular_covariance, .invalid_input, 'Cholesky rank-1 downdate is singular or violates positive-definiteness threshold')
+	}
+}
+
+struct DowndateRotations {
+mut:
+	cs         [max_covariance_dim]CholDD
+	ss         [max_covariance_dim]CholDD
+	first_nz_s int
+}
+
+fn build_downdate_rotations(n int, alpha f64, dd_rho_sq CholDD, solve &DowndateSolve, mut rotations DowndateRotations) {
 	// Build exact backward orthogonal Givens rotations in 106-bit CholDD from sqrt(dd_rho_sq) and p = sqrt(alpha)*q.
 	sa_dd := chol_dd_sqrt(chol_dd_from_f64(alpha))
-	mut cs_dd := [max_covariance_dim]CholDD{}
-	mut ss_dd := [max_covariance_dim]CholDD{}
 	mut alpha_cur := chol_dd_sqrt(dd_rho_sq)
-	mut first_nz_s := n
+	rotations.first_nz_s = n
 	for k := n - 1; k >= 0; k-- {
-		pk_dd := chol_dd_mul(sa_dd, q[k])
+		pk_dd := chol_dd_mul(sa_dd, solve.q[k])
 		if pk_dd.hi == 0.0 {
-			cs_dd[k] = chol_dd_from_f64(1.0)
+			rotations.cs[k] = chol_dd_from_f64(1.0)
 			continue
 		}
 		scale_dd := chol_dd_sqrt(chol_dd_add(chol_dd_mul(alpha_cur, alpha_cur), chol_dd_mul(pk_dd,
 			pk_dd)))
-		cs_dd[k] = chol_dd_div(alpha_cur, scale_dd)
-		ss_dd[k] = chol_dd_div(pk_dd, scale_dd)
-		first_nz_s = k
+		rotations.cs[k] = chol_dd_div(alpha_cur, scale_dd)
+		rotations.ss[k] = chol_dd_div(pk_dd, scale_dd)
+		rotations.first_nz_s = k
 		alpha_cur = scale_dd
 	}
+}
+
+fn apply_downdate_rotations(l_in []f64, n int, alpha f64, v []f64, dd_rho_sq CholDD, rho_certified_gt_eps bool, rotations &DowndateRotations, mut l_out []f64) ! {
 	for i := 0; i < n; i++ {
 		mut ti_dd := CholDD{}
 		mut max_abs := 0.0
@@ -2510,11 +2443,11 @@ fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []
 				k_stop++
 			}
 		}
-		ti_stop := if k_stop > first_nz_s { k_stop } else { first_nz_s }
+		ti_stop := if k_stop > rotations.first_nz_s { k_stop } else { rotations.first_nz_s }
 		for k := i; k >= k_stop; k-- {
 			lik_dd := chol_dd_from_f64(l_in[row_off + k])
-			ck := cs_dd[k]
-			sk := ss_dd[k]
+			ck := rotations.cs[k]
+			sk := rotations.ss[k]
 			if sk.hi == 0.0 {
 				norm_lik := if l_in[row_off + k] == 0.0 { 0.0 } else { l_in[row_off + k] }
 				l_out[row_off + k] = norm_lik
@@ -2562,6 +2495,40 @@ fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []
 				l_out)
 		}
 	}
+}
+
+fn compute_rank1_downdate_dd(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) ! {
+	mut q_pool := []CholTerm{len: n * downdate_terms_per_q, cap: n * downdate_terms_per_q}
+	defer {
+		unsafe { q_pool.free() }
+	}
+	// The helpers do not retain these stack borrows. Prevent V from heap-promoting
+	// fixed-array scratch when its address is taken under -gc none.
+	mut solve_scratch := DowndateSolve{}
+	mut solve := unsafe { __addr(solve_scratch) }
+	mut needs_exact_bi := downdate_solve_needs_exact(l_in, n, v, mut solve, mut q_pool)
+	if !needs_exact_bi {
+		needs_exact_bi = downdate_rotation_needs_exact(l_in, n, alpha, solve)
+	}
+	eps_dd := chol_dd_from_f64(chol_cancel_eps)
+	mut dd_rho_sq := CholDD{}
+	if !needs_exact_bi {
+		dd_rho_sq, needs_exact_bi = certify_downdate_rho(n, alpha, eps_dd, solve, q_pool)
+	}
+	if needs_exact_bi {
+		dd_rho_sq = solve_downdate_exact(l_in, n, v, alpha, mut solve)!
+	} else {
+		if !downdate_has_nonzero_q(n, solve) {
+			copy_downdate_lower_triangle(l_in, n, mut l_out)
+			return
+		}
+		validate_downdate_rho(dd_rho_sq, eps_dd)!
+	}
+
+	mut rotation_scratch := DowndateRotations{}
+	mut rotations := unsafe { __addr(rotation_scratch) }
+	build_downdate_rotations(n, alpha, dd_rho_sq, solve, mut rotations)
+	apply_downdate_rotations(l_in, n, alpha, v, dd_rho_sq, needs_exact_bi, rotations, mut l_out)!
 }
 
 fn compute_rank1_downdate(l_in []f64, n int, alpha f64, v []f64, mut l_out []f64) ! {
